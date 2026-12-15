@@ -1,0 +1,500 @@
+"use strict";
+/* ClearSpeak Skill 5: browser handles the interface, Supabase holds content and private records. */
+const $ = id => document.getElementById(id);
+const config = window.CLEARSPEAK_CONFIG || {};
+const readyConfig = /^https:\/\/.+\.supabase\.co\/?$/.test(config.supabaseUrl || "") &&
+  !String(config.supabasePublishableKey || "").startsWith("PASTE_");
+const db = readyConfig && window.supabase?.createClient ? window.supabase.createClient(
+  config.supabaseUrl, config.supabasePublishableKey, {auth: {persistSession:true, autoRefreshToken:true}}
+) : null;
+let user = null;
+let words = [], wordList = [], index = 0, mode = "lesson";
+let lessons = [], lessonAt = 0, practiceMode = "word";
+let lessonPracticed = new Set(), completedLessons = new Set();
+let savedIds = new Set(), totalAttempts = 0, closeAttempts = 0;
+let historyPage = 0, historyDone = false, latestRows = [];
+const PAGE_SIZE = 10;
+let recorder = null, stream = null, recordingURL = null, recordedFor = null;
+let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVersion = 0;
+let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
+let savingRecognitionRun = -1, manuallyReviewed = false;
+
+function showCloud(message, isError=false) {
+  $("cloudStatus").textContent=message;
+  $("cloudStatus").dataset.error=String(isError);
+}
+function notify(msg,kind="") { const el=$("recordStatus"); el.textContent=msg; el.className="notice "+kind; }
+function errorMessage(e) {return e?.message || "Unknown error";}
+function normalize(s){return String(s||"").toLowerCase().replace(/[^a-z\s]/g,"").trim().replace(/\s+/g," ");}
+function current(){return wordList[index] || null;}
+function hintParts(item){
+  const hint=String(item?.hint||"");
+  const lesson=hint.match(/Lesson\s+(\d+)\s*:\s*([^|]+)/i);
+  const say=hint.match(/Say:\s*([^|]+)/i);
+  const example=hint.match(/Example:\s*(.+)$/i);
+  return {num:lesson?Number(lesson[1]):null,title:lesson?lesson[2].trim():"Practice words",say:say?say[1].trim():hint,example:example?example[1].trim():""};
+}
+function targetText(){return practiceMode==="sentence"?(hintParts(current()).example||current()?.word||""):(current()?.word||"");}
+function recordingKey(){return current()?current().id+"|"+practiceMode:null;}
+function recordingForCurrent(){return !!recordingURL&&recordedFor===recordingKey();}
+function buildLessons(){
+  lessons=[];
+  const groups=new Map();
+  words.forEach((w,i)=>{const p=hintParts(w);const no=p.num||Math.floor(i/5)+1;
+    if(!groups.has(no))groups.set(no,{number:no,title:p.num?p.title:`Lesson ${no}`,words:[]});
+    groups.get(no).words.push(w);
+  });
+  lessons=[...groups.values()].sort((a,b)=>a.number-b.number);
+  loadLessonCompletions();renderLessonChoices();
+}
+function completionKey(){return "clearspeak-completed-v2:"+(user?.id||"guest");}
+function loadLessonCompletions(){
+  try{const a=JSON.parse(localStorage.getItem(completionKey())||"[]");completedLessons=new Set(Array.isArray(a)?a:[]);}catch{completedLessons=new Set();}
+}
+function saveLessonCompletion(no){
+  completedLessons.add(no);
+  try{localStorage.setItem(completionKey(),JSON.stringify([...completedLessons]));}catch{}
+  renderLessonChoices();
+}
+function renderLessonChoices(){
+  const root=$("lessonChooser");if(!root)return;root.replaceChildren();
+  if(!lessons.length){root.textContent="Lessons will appear when the practice words load.";return;}
+  for(let i=0;i<lessons.length;i++){
+    const item=lessons[i],completed=completedLessons.has(item.number);
+    const b=document.createElement("button");b.type="button";b.className="lesson-card"+(completed?" completed":"");
+    const no=document.createElement("span");no.className="lesson-number";no.textContent=`LESSON ${item.number}`;
+    const title=document.createElement("span");title.className="lesson-title";title.textContent=item.title;
+    const detail=document.createElement("span");detail.className="lesson-detail";detail.textContent=`${item.words.length} words · ${completed?"✓ Done on this device · Practise again":"Start whenever you like"}`;
+    b.append(no,title,detail);b.onclick=()=>startLesson(i);root.append(b);
+  }
+}
+function startLesson(i){
+  if(!lessons[i])return;
+  lessonAt=i;mode="lesson";wordList=lessons[i].words.slice();index=0;
+  practiceMode="word";lessonPracticed=new Set();displayWord();navigate("practice");
+}
+function startQuickLesson(){
+  const i=lessons.findIndex(x=>!completedLessons.has(x.number));
+  startLesson(i<0?0:i);
+}
+function updateLessonStatus(){
+  const el=$("lessonStatus"),finish=$("finishLesson");
+  if(!el)return;
+  const show=mode==="lesson",done=lessonPracticed.size;
+  el.textContent=show?`${done} of ${wordList.length} words practised in this lesson`:`Saved-word practice`;
+  finish.classList.toggle("hide",!show||done!==wordList.length||!wordList.length);
+}
+function completeLesson(){
+  if(mode!=="lesson"||!wordList.length||lessonPracticed.size!==wordList.length){
+    return notify(`Record all ${wordList.length} words at least once to complete this lesson.`,"warn");
+  }
+  saveLessonCompletion(lessons[lessonAt].number);
+  $("completeText").textContent=`You recorded all ${wordList.length} words from Lesson ${lessons[lessonAt].number}: ${lessons[lessonAt].title}. You can stop for today or continue with the next lesson.`;
+  $("continueLesson").textContent=lessonAt<lessons.length-1?"Continue to the next lesson →":"Practise Lesson 1 again →";
+  navigate("complete");
+}
+function setPracticeMode(next){
+  if(next==="sentence"&&!hintParts(current()).example)return notify("This word doesn't have an example sentence yet.","warn");
+  if(recorder?.state==="recording")return notify("Stop recording before changing practice modes.","warn");
+  if(next===practiceMode)return;
+  practiceMode=next;discardAudio();updatePracticeMode();
+  notify(`Ready to practise the ${practiceMode}.`);
+}
+function updatePracticeMode(){
+  const sentence=hintParts(current()).example;
+  $("exampleSentence").textContent=sentence?`“${sentence}”`:"No example sentence for this word yet.";
+  $("sentenceMode").disabled=!sentence;
+  $("wordMode").className="btn "+(practiceMode==="word"?"blue":"outline");
+  $("sentenceMode").className="btn "+(practiceMode==="sentence"?"blue":"outline");
+  $("practiceTargetLabel").textContent=practiceMode==="word"?"You are practising one word.":"You are practising the complete example sentence.";
+  $("activeTargetType").textContent=practiceMode==="word"?"the word":"the sentence";
+  $("checkWord").textContent=practiceMode==="word"?"🔍 Check my word":"🔍 Check my sentence";
+  $("recognitionFeedback").textContent=`Record the ${practiceMode} for automatic recognition feedback, or use Check my ${practiceMode} to try again.`;
+}
+
+function navigate(page){
+  if(recorder?.state==="recording"){notify("Stop your recording before changing pages.","warn");return;}
+  document.querySelectorAll(".page").forEach(el=>el.classList.toggle("active",el.id===page));
+  document.querySelectorAll("nav button").forEach(el=>{
+    const yes=el.dataset.page===page; el.classList.toggle("active",yes);
+    if(yes) el.setAttribute("aria-current","page");else el.removeAttribute("aria-current");
+  });
+  if(page!=="practice"&&recognitionBusy)stopRecognition();
+  if(page==="progress") refreshProgress();
+  window.scrollTo({top:0,behavior:"auto"});
+}
+function enableControls(){
+  const hasWords=!!words.length;
+  $("startPractice").disabled=!hasWords;
+  $("playModel").disabled=!hasWords;
+  $("record").disabled=!hasWords;
+  $("prevWord").disabled=!hasWords;
+  $("nextWord").disabled=!hasWords;
+  $("saveWeak").disabled=!hasWords||!user;
+  $("practiceSaved").disabled=!savedIds.size||!user;
+  $("downloadReport").disabled=!user;
+  $("clearProgress").disabled=!user;
+  const canCheck = hasWords && recordingForCurrent() && !recognitionBusy && recorder?.state!=="recording";
+  $("checkWord").disabled=!canCheck;
+  const canManual = canCheck && !!user && recognizedText===null && !manuallyReviewed;
+  $("markGood").disabled=!canManual;
+  $("markWeak").disabled=!canManual;
+}
+function stopRecognition(){
+  recognitionRun++;
+  try {recognizer?.abort();} catch {}
+  recognizer=null;
+  recognitionBusy=false;
+}
+function discardAudio(){
+  stopRecognition();
+  if(recordingURL){URL.revokeObjectURL(recordingURL);recordingURL=null;}
+  recordedFor=null;recognizedText=null;recognizerFailure="";
+  lastSavedRecognitionRun=-1;savingRecognitionRun=-1;manuallyReviewed=false;
+  $("replay").disabled=true;
+  $("recognitionFeedback").className="notice";
+  $("recognitionFeedback").textContent=`Record the ${practiceMode} for an automatic recognition check.`;
+  enableControls();
+}
+function displayWord(){
+  if(!current()) {
+    $("practiceWord").textContent="No published practice words yet";
+    $("wordHint").textContent="Set up Supabase, then run the SQL file to add words.";
+    $("wordCount").textContent="Word 0 of 0";
+    $("wordProgressFill").style.width="0%";
+    $("wordProgress").setAttribute("aria-valuenow","0");
+    $("exampleSentence").textContent="";$("wordHint").textContent="";
+    enableControls();return;
+  }
+  discardAudio();
+  $("practiceWord").textContent=current().word;
+  $("wordHint").textContent=hintParts(current()).say || "";
+  updatePracticeMode();
+  $("wordCount").textContent=`Word ${index+1} of ${wordList.length}`;
+  $("setLabel").textContent=mode==="saved"?"Saved words":`Lesson ${lessons[lessonAt]?.number||1} · ${lessons[lessonAt]?.title||"Practice"}`;
+  const pct=Math.round((index+1)*100/wordList.length);
+  $("wordProgressFill").style.width=pct+"%";
+  $("wordProgress").setAttribute("aria-valuenow",pct);
+  updateLessonStatus();notify("Ready to practise.");enableControls();
+}
+async function loadWords(){
+  if(!db){showCloud("Cloud setup needed: enter the Supabase URL and public key in config.js, then run the SQL schema.",true);displayWord();return;}
+  const {data,error}=await db.from("practice_words").select("id,word,hint,model_audio_url,sort_order").eq("is_published",true).order("sort_order").order("id").limit(100);
+  if(error){showCloud("Could not load lessons: "+errorMessage(error),true);return;}
+  words=data || [];buildLessons();mode="lesson";lessonAt=0;wordList=lessons[0]?.words.slice()||[];index=0;displayWord();
+  if(!words.length)showCloud("Connected, but no published words were found. Run the SQL seed in Supabase.",true);
+  else showCloud(user?`Signed in · ${words.length} published words ready`:`${words.length} published words loaded · Sign in to save progress`);
+}
+async function signIn(){
+  if(!db)return showCloud("Configure Supabase first.",true);
+  const email=$("email").value.trim(), password=$("password").value;
+  if(!email||!password)return showCloud("Enter an email and password.",true);
+  const {error}=await db.auth.signInWithPassword({email,password});
+  if(error) showCloud("Sign in failed: "+errorMessage(error),true);
+}
+async function signUp(){
+  if(!db)return showCloud("Configure Supabase first.",true);
+  const email=$("email").value.trim(),password=$("password").value;
+  if(!email||password.length<6)return showCloud("Enter an email and a password with at least 6 characters.",true);
+  const {data,error}=await db.auth.signUp({email,password});
+  if(error)showCloud("Sign up failed: "+errorMessage(error),true);
+  else if(!data.session) showCloud("Check your email for confirmation, then sign in. Use a test account, not personal classmate data.");
+  else showCloud("Account created. Your progress can now be saved.");
+}
+async function signOut(){if(!db)return;const {error}=await db.auth.signOut();if(error)showCloud(errorMessage(error),true);}
+async function onSession(session){
+  const prior=user?.id;
+  user=session?.user||null;
+  $("guestControls").classList.toggle("hide",!!user);
+  $("memberControls").classList.toggle("hide",!user);
+  $("userLabel").textContent=user?`Signed in: ${user.email||"account"}`:"";
+  if(prior!==user?.id){ savedIds=new Set(); totalAttempts=0;closeAttempts=0;latestRows=[];historyPage=0;historyDone=false;loadLessonCompletions();renderLessonChoices();}
+  enableControls();
+  if(user){
+    await refreshProgress();
+    if($("cloudStatus").dataset.error!=="true")showCloud(`Signed in · ${words.length} published words ready · Results save to Progress`);
+  }else {renderProgress();showCloud(words.length?"Published practice words are ready. Sign in to save private progress.":"Sign in to save private progress once lessons load.");}
+}
+async function loadSavedWords(){
+  savedIds=new Set();if(!user)return;
+  const {data,error}=await db.from("saved_words").select("word_id").eq("user_id",user.id).order("created_at",{ascending:false}).limit(500);
+  if(error)throw error;
+  savedIds=new Set((data||[]).map(r=>r.word_id));
+}
+async function loadAttemptCounts(){
+  totalAttempts=0;closeAttempts=0;if(!user)return;
+  const [all,close]=await Promise.all([
+    db.from("practice_attempts").select("id",{count:"exact",head:true}).eq("user_id",user.id),
+    db.from("practice_attempts").select("id",{count:"exact",head:true}).eq("user_id",user.id).eq("review","close")
+  ]);
+  if(all.error||close.error)throw(all.error||close.error);
+  totalAttempts=all.count||0;closeAttempts=close.count||0;
+}
+async function loadHistory(reset=false){
+  if(reset){historyPage=0;historyDone=false;latestRows=[];}
+  if(!user||historyDone)return;
+  const start=historyPage*PAGE_SIZE;
+  const {data,error}=await db.from("practice_attempts")
+    .select("id,word_id,review,recognized_text,created_at,practice_words(word)")
+    .eq("user_id",user.id).order("created_at",{ascending:false}).range(start,start+PAGE_SIZE-1);
+  if(error)throw error;
+  latestRows.push(...(data||[]));
+  historyDone=(data||[]).length<PAGE_SIZE;
+  historyPage++;
+}
+async function refreshProgress(){
+  if(!user){renderProgress();return;}
+  try{await Promise.all([loadSavedWords(),loadAttemptCounts()]);await loadHistory(true);renderProgress();enableControls();}
+  catch(e){showCloud("Progress could not load: "+errorMessage(e),true);}
+}
+function renderProgress(){
+  $("totalAttempts").textContent=user?totalAttempts:"0";
+  $("closeAttempts").textContent=user?closeAttempts:"0";
+  $("weakWordsCount").textContent=user?savedIds.size:"0";
+  const root=$("savedWords");root.replaceChildren();
+  if(!user){root.textContent="Sign in to see your saved words.";}
+  else if(!savedIds.size){root.textContent="No words saved yet. Save a word from the Practice screen.";}
+  else{
+    const list=document.createElement("ul");list.className="wordlist";
+    for(const id of savedIds){
+      const row=words.find(w=>w.id===id);
+      const li=document.createElement("li");const b=document.createElement("b");b.textContent=row?.word||`Archived word (${id.slice(0,8)})`;
+      const remove=document.createElement("button");remove.className="btn outline small";remove.textContent="Remove";
+      remove.onclick=()=>removeSaved(id);li.append(b,remove);list.append(li);
+    }root.append(list);
+  }
+  const hist=$("attemptHistory");hist.replaceChildren();
+  if(!user || !latestRows.length){const li=document.createElement("li");li.textContent=user?"No reviewed attempts yet.":"Sign in to see your practice history.";hist.append(li);}
+  else for(const a of latestRows){
+    const li=document.createElement("li"), left=document.createElement("div"), b=document.createElement("b"),sm=document.createElement("small"),tag=document.createElement("span");
+    b.textContent=a.practice_words?.word||`Word ${a.word_id.slice(0,8)}`;
+    const sentenceResult=String(a.recognized_text||"").startsWith("sentence:");
+    const transcript=sentenceResult?String(a.recognized_text).slice(9):a.recognized_text;
+    sm.textContent=new Date(a.created_at).toLocaleString()+(transcript&&transcript!=="manual"?` · browser heard “${transcript}”`:"");
+    tag.className="tag "+(a.review==="close"?"good":"");
+    tag.textContent=sentenceResult?(transcript==="manual"?(a.review==="close"?"Sentence self-reviewed":"Sentence: practise"):(a.review==="close"?"Sentence recognized":"Sentence: retry")):(a.recognized_text?(a.review==="close"?"Word recognized":"Try again"):(a.review==="close"?"Self-reviewed close":"Self-reviewed: practise"));
+    left.append(b,sm);li.append(left,tag);hist.append(li);
+  }
+  $("olderAttempts").disabled=!user||historyDone;
+  $("historyStatus").textContent=user?`${latestRows.length} shown · ${totalAttempts} total`:"Account required";
+  enableControls();
+}
+async function saveWeak(){
+  if(!user)return showCloud("Please sign in before saving difficult words.",true);
+  if(!current())return;
+  const id=current().id;
+  const {error}=await db.from("saved_words").upsert({user_id:user.id,word_id:id},{onConflict:"user_id,word_id",ignoreDuplicates:true});
+  if(error)notify("Could not save word: "+errorMessage(error),"warn");
+  else {savedIds.add(id);enableControls();notify(`“${current().word}” was saved to your account.`,"ok");}
+}
+async function removeSaved(wordId){
+  if(!user)return;
+  const {error}=await db.from("saved_words").delete().eq("user_id",user.id).eq("word_id",wordId);
+  if(error)showCloud("Could not remove word: "+errorMessage(error),true);
+  else {savedIds.delete(wordId);renderProgress();}
+}
+async function review(kind){
+  if(!user)return showCloud("Please sign in before saving a practice result.",true);
+  if(!recordingForCurrent())return notify(`Record this ${practiceMode} before saving a review.`,"warn");
+  if(recognizedText!==null)return notify("The browser already checked this word. You can try another recording.","warn");
+  if(manuallyReviewed)return;
+  const payload={user_id:user.id,word_id:current().id,review:kind,recognized_text:practiceMode==="sentence"?"sentence:manual":null};
+  const {error}=await db.from("practice_attempts").insert(payload);
+  if(error)return notify("Could not save review: "+errorMessage(error),"warn");
+  if(kind==="practice")await saveWeak();
+  manuallyReviewed=true;enableControls();
+  notify(kind==="close"?"Manual review saved. You can retry or move on.":"Manual review saved. This word is in your saved list.","ok");
+  totalAttempts++;if(kind==="close")closeAttempts++;
+}
+function playModel(){
+  if(!current())return;
+  if(practiceMode==="word"&&current().model_audio_url){const a=new Audio(current().model_audio_url);a.play().catch(()=>notify("Model audio could not play.","warn"));return;}
+  if(!("speechSynthesis" in window))return notify("This browser cannot play a model voice.","warn");
+  speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(targetText());u.lang="en-US";u.rate=.78;speechSynthesis.speak(u);
+}
+function isRecognitionMatch(transcript,target){
+  // Compares the browser's transcript with the word or complete sentence.
+  // This does not measure individual sounds or pronunciation accuracy.
+  return normalize(transcript)!=="" && normalize(transcript)===normalize(target);
+}
+function sentenceWordCount(transcript,target){
+  const actual=normalize(transcript).split(" ").filter(Boolean),expected=normalize(target).split(" ").filter(Boolean);
+  // Ordered longest common subsequence: not a pronunciation score.
+  const dp=Array(actual.length+1).fill(null).map(()=>Array(expected.length+1).fill(0));
+  for(let i=1;i<=actual.length;i++)for(let j=1;j<=expected.length;j++){
+    dp[i][j]=actual[i-1]===expected[j-1]?dp[i-1][j-1]+1:Math.max(dp[i-1][j],dp[i][j-1]);
+  }
+  return {matched:dp[actual.length][expected.length],total:expected.length};
+}
+function showTranscript(){
+  const el=$("recognitionFeedback");
+  if(recognizedText!==null){
+    const match=isRecognitionMatch(recognizedText,targetText());
+    const item=practiceMode==="word"?"word":"sentence";
+    const detail=practiceMode==="sentence"&&!match?sentenceWordCount(recognizedText,targetText()):null;
+    el.className="notice "+(match?"ok":"warn");
+    el.textContent=`Browser heard: “${recognizedText}”\n${match?`✓ ${item==="word"?"Word":"Sentence"} recognized! It matches the target.`:`↻ Try again. ${detail?`The browser matched ${detail.matched} of ${detail.total} words in order.`:"The recognized word did not match."}`}\nRecognition can make mistakes and is not a detailed pronunciation score.${user?"\nResults are saved automatically when possible.":"\nSign in to save results to Progress."}`;
+  }else if(recognitionBusy){
+    el.className="notice";
+    el.textContent="Listening for the word… Speak clearly, then stop or pause. Automatic checking may take a moment.";
+  }else{
+    el.className="notice";
+    el.textContent=recognizerFailure||"No recognition result yet. Select Check my word and say it again, or use manual review.";
+  }
+}
+async function saveRecognizedAttempt(run){
+  if(!db||!user||!recordingForCurrent()||recognizedText===null||manuallyReviewed)return;
+  if(run!==recognitionRun||run===lastSavedRecognitionRun||run===savingRecognitionRun)return;
+  const wordId=current().id, transcript=recognizedText, type=practiceMode;
+  const isMatch=isRecognitionMatch(transcript,targetText());
+  savingRecognitionRun=run;
+  try{
+    const {error}=await db.from("practice_attempts").insert({
+      user_id:user.id, word_id:wordId, review:isMatch?"close":"practice", recognized_text:(type==="sentence"?"sentence:":"").concat(transcript).slice(0,250)
+    });
+    if(error)throw error;
+    lastSavedRecognitionRun=run;
+    totalAttempts++;if(isMatch)closeAttempts++;
+    if(run===recognitionRun)notify(isMatch?"✓ Recognized match saved to Progress.":"Recognition result saved. You can try the word again.",isMatch?"ok":"warn");
+  }catch(e){if(run===recognitionRun)notify("Recognition worked, but the result could not be saved: "+errorMessage(e),"warn");}
+  finally{if(savingRecognitionRun===run)savingRecognitionRun=-1;}
+}
+function startRecognition({retry=false}={}){
+  stopRecognition();recognizedText=null;recognizerFailure="";
+  const Type=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!Type){
+    recognizerFailure="Automatic word recognition isn't available in this browser. Try a recent Chrome browser, or use the manual review buttons.";
+    showTranscript();enableControls();return;
+  }
+  const run=recognitionRun, attempt=attemptVersion, wordId=current()?.id, targetMode=practiceMode;
+  try{
+    recognizer=new Type();
+    recognizer.lang="en-US";recognizer.interimResults=false;recognizer.continuous=false;recognizer.maxAlternatives=1;
+    recognitionBusy=true;showTranscript();enableControls();
+    recognizer.onresult=event=>{
+      if(run!==recognitionRun||attempt!==attemptVersion||wordId!==current()?.id||targetMode!==practiceMode)return;
+      const transcript=event.results?.[0]?.[0]?.transcript?.trim();
+      if(!transcript)return;
+      recognizedText=transcript;
+      recognitionBusy=false;showTranscript();enableControls();
+      void saveRecognizedAttempt(run);
+    };
+    recognizer.onerror=event=>{
+      if(run!==recognitionRun||attempt!==attemptVersion)return;
+      const errors={"no-speech":"No clear word was heard. Try Check my word and speak again.","not-allowed":"Speech recognition permission was blocked. Check Chrome's microphone permission.","audio-capture":"The microphone wasn't available for recognition.","network":"Speech recognition couldn't reach its service. Check your internet connection.","language-not-supported":"English recognition is unavailable on this device."};
+      recognizerFailure=errors[event.error]||`Speech recognition unavailable (${event.error}). Try Check my word again.`;
+      recognitionBusy=false;showTranscript();enableControls();
+    };
+    recognizer.onend=()=>{
+      if(run!==recognitionRun||attempt!==attemptVersion)return;
+      recognitionBusy=false;
+      if(recognizedText===null&&!recognizerFailure)recognizerFailure="The browser did not return a word. Choose Check my word to try again.";
+      showTranscript();enableControls();
+    };
+    recognizer.start();
+  }catch(e){
+    recognitionBusy=false;
+    recognizerFailure="Couldn't start word recognition. Use Check my word again, or compare manually.";
+    showTranscript();enableControls();
+  }
+}
+function checkWordAgain(){
+  if(!recordingForCurrent())return notify(`Record the ${practiceMode} first.`,"warn");
+  if(recognizer?.state==="recording")return;
+  // This is a NEW live microphone check, not analysis of the saved audio Blob.
+  notify(`Say the ${practiceMode} once more. Chrome will try to recognize it.`);
+  startRecognition({retry:true});
+}
+async function toggleRecord(){
+  if(recorder?.state==="recording"){recorder.stop();$("record").textContent="🎤 Record";return;}
+  if(!current())return;
+  if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder==="undefined")return notify("Microphone recording requires HTTPS or localhost in a supported browser.","warn");
+  discardAudio();let pending;
+  try{pending=await navigator.mediaDevices.getUserMedia({audio:true});}
+  catch{return notify("Microphone not available or permission denied.","warn");}
+  stream=pending;let chunks=[];let local;
+  try{local=new MediaRecorder(stream);}catch{pending.getTracks().forEach(t=>t.stop());return notify("Unsupported recording format.","warn");}
+  recorder=local;attemptVersion++;const thisId=current().id, thisMode=practiceMode;
+  local.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
+  local.onstop=()=>{
+    pending.getTracks().forEach(t=>t.stop());stream=null;
+    const blob=new Blob(chunks,{type:local.mimeType||"audio/webm"});
+    if(blob.size&&thisId===current()?.id){
+      recordingURL=URL.createObjectURL(blob);recordedFor=thisId+"|"+thisMode;
+      if(mode==="lesson")lessonPracticed.add(thisId);
+      $("replay").disabled=false;
+      updateLessonStatus();
+      notify(`Recorded! Replay your ${thisMode}, review the result, or try again.`,"ok");
+      showTranscript();enableControls();
+      if(recognizedText!==null)void saveRecognizedAttempt(recognitionRun);
+    }else notify("No usable recording was captured.","warn");
+  };
+  local.start();$("record").textContent="■ Stop";
+  notify(`Recording… say the ${practiceMode}, then press Stop. ClearSpeak will try to recognize it.`);
+  startRecognition();
+}
+function replay(){if(!recordingForCurrent())return notify("Record first.","warn");new Audio(recordingURL).play().catch(()=>notify("Audio playback was blocked.","warn"));}
+function step(direction){
+  if(recorder?.state==="recording")return notify("Stop recording before changing words.","warn");
+  if(!wordList.length)return;
+  attemptVersion++;stopRecognition();
+  if(mode==="lesson"){
+    if(direction>0&&index===wordList.length-1){
+      if(lessonPracticed.size===wordList.length)return completeLesson();
+      const firstMissing=wordList.findIndex(w=>!lessonPracticed.has(w.id));
+      index=firstMissing<0?0:firstMissing;
+      displayWord();notify("Record each word once to finish. You can retry any word.","warn");return;
+    }
+    index=Math.max(0,Math.min(wordList.length-1,index+direction));
+  }else index=(index+direction+wordList.length)%wordList.length;
+  displayWord();
+}
+function startSaved(){
+  if(!user)return showCloud("Sign in to practise saved words.",true);
+  const list=words.filter(w=>savedIds.has(w.id));
+  if(!list.length)return showCloud("There are no published saved words to practise.",true);
+  mode="saved";practiceMode="word";wordList=list;index=0;displayWord();navigate("practice");
+}
+function markdownReport(){
+  if(!user)return showCloud("Sign in to export your history.",true);
+  const stamp=new Date().toISOString().slice(0,10);
+  const rows=latestRows.map(a=>`| ${(a.practice_words?.word||a.word_id).replace(/\|/g,"/")} | ${a.review==="close"?"Sounds close":"Needs practice"} | ${a.created_at.slice(0,10)} |`);
+  const md=["# ClearSpeak Practice Report","",`Generated: ${stamp}`,`Account: ${user.email||"signed-in learner"}`,"",`Attempts recorded: ${totalAttempts}`,`Sounds close: ${closeAttempts}`,`Saved words: ${savedIds.size}`,"","## Most recent loaded attempts (maximum 10 per page)","| Word | My review | Date |","| --- | --- | --- |",...rows].join("\n");
+  const url=URL.createObjectURL(new Blob([md],{type:"text/markdown;charset=utf-8"}));
+  const a=document.createElement("a");a.href=url;a.download=`clearspeak-report-${stamp}.md`;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1500);
+}
+async function clearAll(){
+  // History is deliberately append-only under Skill 5; no bulk erase from client.
+  showCloud("Practice history is append-only for evidence. You can remove individual saved words or request account/data deletion from the project owner.");
+}
+function hook(){
+  document.querySelectorAll("nav button").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.page)));
+  $("startPractice").onclick=startQuickLesson;
+  $("openSaved").onclick=()=>navigate("progress");
+  $("playModel").onclick=playModel;$("record").onclick=toggleRecord;$("replay").onclick=replay;
+  $("checkWord").onclick=checkWordAgain;
+  $("wordMode").onclick=()=>setPracticeMode("word");
+  $("sentenceMode").onclick=()=>setPracticeMode("sentence");
+  $("finishLesson").onclick=completeLesson;
+  $("continueLesson").onclick=()=>startLesson(lessonAt+1<lessons.length?lessonAt+1:0);
+  $("finishToday").onclick=()=>navigate("goodbye");
+  $("goodbyeHome").onclick=()=>navigate("home");
+  $("goodbyeProgress").onclick=()=>navigate("progress");
+  $("markGood").onclick=()=>review("close");$("markWeak").onclick=()=>review("practice");
+  $("saveWeak").onclick=saveWeak;$("nextWord").onclick=()=>step(1);$("prevWord").onclick=()=>step(-1);
+  $("practiceSaved").onclick=startSaved;$("downloadReport").onclick=markdownReport;
+  $("clearProgress").textContent="About deleting my data";$("clearProgress").onclick=clearAll;
+  $("signIn").onclick=signIn;$("signUp").onclick=signUp;$("signOut").onclick=signOut;
+  $("olderAttempts").onclick=async()=>{try{await loadHistory();renderProgress();}catch(e){showCloud(errorMessage(e),true);}};
+}
+async function init(){
+  hook();displayWord();
+  if(!db){showCloud("Setup needed: create a Supabase project, run supabase-schema.sql, then fill config.js with your public URL/key. See README.md.",true);return;}
+  const {data:{session},error}=await db.auth.getSession();
+  if(error)showCloud(errorMessage(error),true);
+  // Listen for changes, including email verification and signing out.
+  db.auth.onAuthStateChange((_event,newSession)=>{setTimeout(()=>onSession(newSession),0);});
+  await loadWords();
+  await onSession(session);
+}
+init().catch(e=>showCloud("App setup error: "+errorMessage(e),true));
