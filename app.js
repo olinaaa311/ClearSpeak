@@ -14,7 +14,7 @@ let lessonPracticed = new Set(), completedLessons = new Set();
 let savedIds = new Set(), totalAttempts = 0, closeAttempts = 0;
 let historyPage = 0, historyDone = false, latestRows = [];
 const PAGE_SIZE = 10;
-let recorder = null, stream = null, recordingURL = null, recordedFor = null, playbackAudio = null;
+let recorder = null, stream = null, recordingURL = null, recordedFor = null, playbackAudio = null, replayAudio = null;
 let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVersion = 0;
 let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
 let savingRecognitionRun = -1, manuallyReviewed = false;
@@ -148,6 +148,7 @@ function stopRecognition(){
 }
 function discardAudio(){
   stopRecognition();
+  if(replayAudio){replayAudio.pause();replayAudio.src="";replayAudio=null;}
   if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio.hidden=true;}
   if(recordingURL){URL.revokeObjectURL(recordingURL);recordingURL=null;}
   recordedFor=null;recognizedText=null;recognizerFailure="";
@@ -508,72 +509,47 @@ function checkWordAgain(){
   startRecognition({retry:true});
 }
 async function toggleRecord(){
-  if(recorder?.state==="recording"){$("record").textContent="🎤 Record";recorder.stop();return;}
+  if(recorder?.state==="recording"){recorder.stop();$("record").textContent="🎤 Record";return;}
   if(!current())return;
   if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder==="undefined")return notify("Microphone recording requires HTTPS or localhost in a supported browser.","warn");
-  discardAudio();
-  let pending;
-  try{pending=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});}
-  catch(e){return notify("Microphone permission was denied or the microphone is unavailable. Check Chrome site settings.","warn");}
-  stream=pending;
-  let chunks=[];
-  let local;
-  try{
-    const formats=["audio/webm;codecs=opus","audio/webm","audio/mp4"];
-    const mimeType=formats.find(type=>MediaRecorder.isTypeSupported?.(type));
-    local=new MediaRecorder(stream,mimeType?{mimeType}:undefined);
-  }catch(e){
-    pending.getTracks().forEach(t=>t.stop());stream=null;
-    return notify("This browser could not create an audio recording. Try the latest Chrome.","warn");
-  }
-  recorder=local;
-  attemptVersion++;
-  const thisId=current().id,thisMode=practiceMode;
+  discardAudio();let pending;
+  try{pending=await navigator.mediaDevices.getUserMedia({audio:true});}
+  catch{return notify("Microphone not available or permission denied.","warn");}
+  stream=pending;let chunks=[];let local;
+  try{local=new MediaRecorder(stream);}catch{pending.getTracks().forEach(t=>t.stop());return notify("Unsupported recording format.","warn");}
+  recorder=local;attemptVersion++;const thisId=current().id, thisMode=practiceMode;
   local.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
-  local.onerror=()=>notify("The browser had a problem recording audio. Please try again.","warn");
   local.onstop=()=>{
     pending.getTracks().forEach(t=>t.stop());stream=null;
-    const blobType=local.mimeType||chunks.find(x=>x.type)?.type||"audio/webm";
-    const blob=new Blob(chunks,{type:blobType});
-    if(!blob.size){
-      notify("No audio was captured. Check that the correct microphone is selected in Chrome, then try again.","warn");
-      return;
-    }
-    if(thisId!==current()?.id||thisMode!==practiceMode)return;
-    recordingURL=URL.createObjectURL(blob);
-    recordedFor=thisId+"|"+thisMode;
-    if(!playbackAudio){
-      notify("The audio player could not be found. Refresh the page and try again.","warn");
-      return;
-    }
-    playbackAudio.pause();
-    playbackAudio.src=recordingURL;
-    playbackAudio.hidden=false;
-    playbackAudio.load();
-    playbackAudio.onerror=()=>notify("Your recording was captured, but this browser could not play it. Try Chrome and record again.","warn");
-    if(mode==="lesson")lessonPracticed.add(thisId);
-    $("replay").disabled=false;
-    updateLessonStatus();
-    recognizerFailure=recognizedText===null
-      ?`Recording saved (${Math.round(blob.size/1024)} KB). Press My voice to replay it. Then press Check my ${thisMode}, wait for “Listening now”, and say it again.`
-      :recognizerFailure;
-    notify(`Recording saved (${Math.round(blob.size/1024)} KB). Use the audio player below to hear it.`,"ok");
-    showTranscript();enableControls();
+    const blob=new Blob(chunks,{type:local.mimeType||"audio/webm"});
+    if(blob.size&&thisId===current()?.id){
+      recordingURL=URL.createObjectURL(blob);recordedFor=thisId+"|"+thisMode;
+      playbackAudio.src=recordingURL;
+      playbackAudio.hidden=false;
+      playbackAudio.load();
+      if(mode==="lesson")lessonPracticed.add(thisId);
+      $("replay").disabled=false;
+      updateLessonStatus();
+      recognitionBusy=false;
+      recognizerFailure=`Your recording is ready. Press My voice to replay it. When you are ready, press Check my ${thisMode} and say it once more for automatic recognition.`;
+      notify("Recording saved. You can now replay your voice.", "ok");
+      showTranscript();enableControls();
+    }else notify("No usable recording was captured.","warn");
   };
-  local.start(250);
-  $("record").textContent="■ Stop";
-  notify(`Recording… say the ${practiceMode}, then press Stop. Your voice will be saved for replay.`);
+  local.start();$("record").textContent="■ Stop";
+  notify(`Recording… say the ${practiceMode}, then press Stop. Replay it with My voice, then use Check my ${practiceMode} when you are ready.`);
 }
-async function replay(){
-  if(!recordingForCurrent()||!recordingURL||!playbackAudio)return notify("Record the word first.","warn");
-  try{
-    playbackAudio.pause();
-    playbackAudio.currentTime=0;
-    await playbackAudio.play();
-    notify("Playing your recording.","ok");
-  }catch(e){
-    notify(`Playback could not start (${e?.name||"browser error"}). Use the audio player's own Play control below.`,"warn");
-  }
+function replay(){
+  if(!recordingForCurrent()||!recordingURL)return notify("Record first.","warn");
+  stopRecognition();
+  if(replayAudio){replayAudio.pause();replayAudio.src="";}
+  replayAudio=new Audio(recordingURL);
+  replayAudio.preload="auto";
+  replayAudio.volume=1;
+  replayAudio.onplay=()=>notify("Playing your recording.","ok");
+  replayAudio.onerror=()=>notify("Your recording could not be played. Please record again.","warn");
+  const result=replayAudio.play();
+  if(result?.catch)result.catch(()=>notify("Playback was blocked. Check your browser's sound output and try again.","warn"));
 }
 function step(direction){
   if(recorder?.state==="recording")return notify("Stop recording before changing words.","warn");
