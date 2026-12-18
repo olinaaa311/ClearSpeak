@@ -28,4 +28,3 @@ main{min-height:calc(100vh - 135px)}.page{display:none;padding-top:48px;padding-
 .end-card{max-width:700px;margin:45px auto 25px;text-align:center;border-radius:26px;padding:75px 30px;background:linear-gradient(135deg,#f6faff,#fff8f5 55%,#f4fbf7);border:1px solid var(--line)}
 .end-card h1{font-size:clamp(32px,5vw,52px);margin:10px 0}.end-card p{color:var(--muted);font-size:17px}.end-confetti{font-size:43px;color:#7399c0}.center-buttons{justify-content:center;margin-top:27px}
 @media(max-width:800px){.lesson-chooser{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:540px){.lesson-chooser{grid-template-columns:1fr}.end-card{padding:48px 18px}.mode-toggle{flex-direction:column}}
-.voice-playback{display:block;width:min(100%,440px);height:42px;margin-top:12px;border-radius:12px}.voice-playback[hidden]{display:none}
