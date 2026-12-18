@@ -476,14 +476,21 @@ async function toggleRecord(){
       if(mode==="lesson")lessonPracticed.add(thisId);
       $("replay").disabled=false;
       updateLessonStatus();
-      notify(`Recorded! Replay your ${thisMode}, review the result, or try again.`,"ok");
+      notify(`Recording saved. Now say the ${thisMode} once more for the automatic speech check.`,"ok");
+      recognitionBusy=true;
+      recognizerFailure="";
       showTranscript();enableControls();
-      if(recognizedText!==null)void saveRecognizedAttempt(recognitionRun);
+      // Release the MediaRecorder microphone before starting browser speech recognition.
+      // Running both microphone APIs at once can cause Chrome to return "no-speech".
+      window.setTimeout(()=>{
+        if(thisId===current()?.id&&thisMode===practiceMode&&recordingForCurrent()&&$("practice").classList.contains("active")){
+          startRecognition({retry:true});
+        }
+      },650);
     }else notify("No usable recording was captured.","warn");
   };
   local.start();$("record").textContent="■ Stop";
-  notify(`Recording… say the ${practiceMode}, then press Stop. ClearSpeak will try to recognize it.`);
-  startRecognition();
+  notify(`Recording… say the ${practiceMode}, then press Stop. Afterward, say it once more for the automatic speech check.`);
 }
 function replay(){if(!recordingForCurrent())return notify("Record first.","warn");new Audio(recordingURL).play().catch(()=>notify("Audio playback was blocked.","warn"));}
 function step(direction){
