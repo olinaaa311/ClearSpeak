@@ -306,11 +306,58 @@ async function review(kind){
   notify(kind==="close"?"Manual review saved. You can retry or move on.":"Manual review saved. This word is in your saved list.","ok");
   totalAttempts++;if(kind==="close")closeAttempts++;
 }
+function preferredEnglishVoice(){
+  const voices=speechSynthesis.getVoices();
+  const english=voices.filter(v=>/^en([_-]|$)/i.test(v.lang||""));
+  const preferredNames=[
+    /Google US English/i,
+    /Samantha/i,
+    /Ava/i,
+    /Jenny/i,
+    /Aria/i,
+    /Microsoft.*Natural/i,
+    /Alex/i,
+    /Allison/i,
+    /Susan/i
+  ];
+  for(const pattern of preferredNames){
+    const match=english.find(v=>pattern.test(v.name||""));
+    if(match)return match;
+  }
+  return english.find(v=>/^en-US\b/i.test(v.lang||""))||english[0]||null;
+}
 function playModel(){
   if(!current())return;
-  if(practiceMode==="word"&&current().model_audio_url){const a=new Audio(current().model_audio_url);a.play().catch(()=>notify("Model audio could not play.","warn"));return;}
-  if(!("speechSynthesis" in window))return notify("This browser cannot play a model voice.","warn");
-  speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(targetText());u.lang="en-US";u.rate=.78;speechSynthesis.speak(u);
+  if(!("speechSynthesis" in window)){
+    if(current().model_audio_url){
+      const audio=new Audio(current().model_audio_url);
+      audio.play().catch(()=>notify("Model audio could not play.","warn"));
+      return;
+    }
+    return notify("This browser cannot play a model voice.","warn");
+  }
+  const speak=()=>{
+    speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance(targetText());
+    const voice=preferredEnglishVoice();
+    if(voice){u.voice=voice;u.lang=voice.lang;}
+    else u.lang="en-US";
+    u.rate=.94;
+    u.pitch=1;
+    u.volume=1;
+    u.onerror=()=>notify("The English model voice could not play. Check your browser's speech settings.","warn");
+    speechSynthesis.speak(u);
+  };
+  if(speechSynthesis.getVoices().length){speak();return;}
+  let started=false;
+  const speakOnce=()=>{
+    if(started)return;
+    started=true;
+    speechSynthesis.onvoiceschanged=null;
+    speak();
+  };
+  speechSynthesis.onvoiceschanged=speakOnce;
+  window.setTimeout(speakOnce,1000);
 }
 function isRecognitionMatch(transcript,target){
   // Compares the browser's transcript with the word or complete sentence.
