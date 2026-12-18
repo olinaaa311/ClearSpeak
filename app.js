@@ -14,7 +14,7 @@ let lessonPracticed = new Set(), completedLessons = new Set();
 let savedIds = new Set(), totalAttempts = 0, closeAttempts = 0;
 let historyPage = 0, historyDone = false, latestRows = [];
 const PAGE_SIZE = 10;
-let recorder = null, stream = null, recordingURL = null, recordedFor = null;
+let recorder = null, stream = null, recordingURL = null, recordedFor = null, playbackAudio = null;
 let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVersion = 0;
 let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
 let savingRecognitionRun = -1, manuallyReviewed = false;
@@ -148,6 +148,7 @@ function stopRecognition(){
 }
 function discardAudio(){
   stopRecognition();
+  if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio=null;}
   if(recordingURL){URL.revokeObjectURL(recordingURL);recordingURL=null;}
   recordedFor=null;recognizedText=null;recognizerFailure="";
   lastSavedRecognitionRun=-1;savingRecognitionRun=-1;manuallyReviewed=false;
@@ -452,7 +453,8 @@ function startRecognition({retry=false}={}){
 }
 function checkWordAgain(){
   if(!recordingForCurrent())return notify(`Record the ${practiceMode} first.`,"warn");
-  if(recognizer?.state==="recording")return;
+  if(playbackAudio&&!playbackAudio.paused)return notify("Finish listening to your recording before the automatic check.","warn");
+  if(recognitionBusy)return;
   // This is a NEW live microphone check, not analysis of the saved audio Blob.
   notify(`Say the ${practiceMode} once more. Chrome will try to recognize it.`);
   startRecognition({retry:true});
@@ -476,23 +478,26 @@ async function toggleRecord(){
       if(mode==="lesson")lessonPracticed.add(thisId);
       $("replay").disabled=false;
       updateLessonStatus();
-      notify(`Recording saved. Now say the ${thisMode} once more for the automatic speech check.`,"ok");
-      recognitionBusy=true;
-      recognizerFailure="";
+      recognitionBusy=false;
+      recognizerFailure=`Your recording is ready. Press My voice to replay it. When you are ready, press Check my ${thisMode} and say it once more for automatic recognition.`;
+      notify("Recording saved. You can now replay your voice.", "ok");
       showTranscript();enableControls();
-      // Release the MediaRecorder microphone before starting browser speech recognition.
-      // Running both microphone APIs at once can cause Chrome to return "no-speech".
-      window.setTimeout(()=>{
-        if(thisId===current()?.id&&thisMode===practiceMode&&recordingForCurrent()&&$("practice").classList.contains("active")){
-          startRecognition({retry:true});
-        }
-      },650);
     }else notify("No usable recording was captured.","warn");
   };
   local.start();$("record").textContent="■ Stop";
   notify(`Recording… say the ${practiceMode}, then press Stop. Afterward, say it once more for the automatic speech check.`);
 }
-function replay(){if(!recordingForCurrent())return notify("Record first.","warn");new Audio(recordingURL).play().catch(()=>notify("Audio playback was blocked.","warn"));}
+function replay(){
+  if(!recordingForCurrent()||!recordingURL)return notify("Record first.","warn");
+  stopRecognition();
+  if(playbackAudio){playbackAudio.pause();playbackAudio.currentTime=0;}
+  playbackAudio=new Audio(recordingURL);
+  playbackAudio.preload="auto";
+  playbackAudio.onplay=()=>notify("Playing your recording.","ok");
+  playbackAudio.onerror=()=>notify("Your recording could not be played. Please record again.","warn");
+  const result=playbackAudio.play();
+  if(result?.catch)result.catch(()=>notify("Playback was blocked. Check your browser's sound output and try again.","warn"));
+}
 function step(direction){
   if(recorder?.state==="recording")return notify("Stop recording before changing words.","warn");
   if(!wordList.length)return;
