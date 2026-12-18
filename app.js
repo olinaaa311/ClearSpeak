@@ -414,40 +414,88 @@ async function saveRecognizedAttempt(run){
 }
 function startRecognition({retry=false}={}){
   stopRecognition();recognizedText=null;recognizerFailure="";
+  let interimTranscript="";
   const Type=window.SpeechRecognition||window.webkitSpeechRecognition;
   if(!Type){
-    recognizerFailure="Automatic word recognition isn't available in this browser. Try a recent Chrome browser, or use the manual review buttons.";
+    recognizerFailure="Automatic speech recognition is not supported in this browser. Please use the latest Chrome, or use the manual review buttons.";
     showTranscript();enableControls();return;
   }
   const run=recognitionRun, attempt=attemptVersion, wordId=current()?.id, targetMode=practiceMode;
   try{
     recognizer=new Type();
-    recognizer.lang="en-US";recognizer.interimResults=false;recognizer.continuous=false;recognizer.maxAlternatives=1;
-    recognitionBusy=true;showTranscript();enableControls();
+    recognizer.lang="en-US";
+    recognizer.interimResults=true;
+    recognizer.continuous=false;
+    recognizer.maxAlternatives=3;
+    recognitionBusy=true;
+    showTranscript();enableControls();
+    recognizer.onstart=()=>{
+      if(run!==recognitionRun||attempt!==attemptVersion)return;
+      const el=$("recognitionFeedback");
+      el.className="notice";
+      el.textContent=`Listening now. Say the ${targetMode} once at a natural pace.`;
+    };
+    recognizer.onaudiostart=()=>{
+      if(run!==recognitionRun||attempt!==attemptVersion)return;
+      const el=$("recognitionFeedback");
+      el.className="notice";
+      el.textContent="Microphone connected. Speak now…";
+    };
+    recognizer.onspeechstart=()=>{
+      if(run!==recognitionRun||attempt!==attemptVersion)return;
+      const el=$("recognitionFeedback");
+      el.className="notice";
+      el.textContent="Speech detected. Keep speaking naturally…";
+    };
     recognizer.onresult=event=>{
       if(run!==recognitionRun||attempt!==attemptVersion||wordId!==current()?.id||targetMode!==practiceMode)return;
-      const transcript=event.results?.[0]?.[0]?.transcript?.trim();
-      if(!transcript)return;
-      recognizedText=transcript;
-      recognitionBusy=false;showTranscript();enableControls();
-      void saveRecognizedAttempt(run);
+      let finalText="";
+      for(let i=event.resultIndex;i<event.results.length;i++){
+        const result=event.results[i];
+        const choices=Array.from(result).map(x=>String(x.transcript||"").trim()).filter(Boolean);
+        if(result.isFinal&&choices.length){
+          finalText=choices.find(x=>isRecognitionMatch(x,targetText()))||choices[0];
+        }else if(choices.length){
+          interimTranscript=choices[0];
+        }
+      }
+      if(finalText){
+        recognizedText=finalText;
+        recognitionBusy=false;showTranscript();enableControls();
+        void saveRecognizedAttempt(run);
+      }else if(interimTranscript){
+        const el=$("recognitionFeedback");
+        el.className="notice";
+        el.textContent=`I heard: “${interimTranscript}”…`;
+      }
     };
     recognizer.onerror=event=>{
       if(run!==recognitionRun||attempt!==attemptVersion)return;
-      const errors={"no-speech":"No clear word was heard. Try Check my word and speak again.","not-allowed":"Speech recognition permission was blocked. Check Chrome's microphone permission.","audio-capture":"The microphone wasn't available for recognition.","network":"Speech recognition couldn't reach its service. Check your internet connection.","language-not-supported":"English recognition is unavailable on this device."};
-      recognizerFailure=errors[event.error]||`Speech recognition unavailable (${event.error}). Try Check my word again.`;
+      const errors={
+        "no-speech":"No speech was detected. Press Check my word again, wait until you see “Listening now”, then say the word.",
+        "not-allowed":"Chrome blocked microphone access for speech recognition. Allow microphone access for this website in Chrome's site settings.",
+        "service-not-allowed":"Chrome's speech recognition service is unavailable. Check your connection and try again.",
+        "audio-capture":"The microphone is busy or unavailable. Close other apps using it, then try again.",
+        "network":"Chrome could not reach its speech recognition service. Check your internet connection.",
+        "language-not-supported":"English speech recognition is unavailable on this device."
+      };
+      recognizerFailure=errors[event.error]||`Speech recognition stopped (${event.error}). Please try again.`;
       recognitionBusy=false;showTranscript();enableControls();
     };
     recognizer.onend=()=>{
       if(run!==recognitionRun||attempt!==attemptVersion)return;
+      if(recognizedText===null&&interimTranscript){
+        recognizedText=interimTranscript;
+        void saveRecognizedAttempt(run);
+      }
       recognitionBusy=false;
-      if(recognizedText===null&&!recognizerFailure)recognizerFailure="The browser did not return a word. Choose Check my word to try again.";
+      if(recognizedText===null&&!recognizerFailure)recognizerFailure="The browser did not return a transcript. Try again and wait for “Listening now” before speaking.";
       showTranscript();enableControls();
     };
     recognizer.start();
   }catch(e){
     recognitionBusy=false;
-    recognizerFailure="Couldn't start word recognition. Use Check my word again, or compare manually.";
+    recognizerFailure=`Couldn't start speech recognition (${e?.name||"browser error"}). Check Chrome's microphone permission and try again.`;
     showTranscript();enableControls();
   }
 }
@@ -460,44 +508,72 @@ function checkWordAgain(){
   startRecognition({retry:true});
 }
 async function toggleRecord(){
-  if(recorder?.state==="recording"){recorder.stop();$("record").textContent="🎤 Record";return;}
+  if(recorder?.state==="recording"){$("record").textContent="🎤 Record";recorder.stop();return;}
   if(!current())return;
   if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder==="undefined")return notify("Microphone recording requires HTTPS or localhost in a supported browser.","warn");
-  discardAudio();let pending;
-  try{pending=await navigator.mediaDevices.getUserMedia({audio:true});}
-  catch{return notify("Microphone not available or permission denied.","warn");}
-  stream=pending;let chunks=[];let local;
-  try{local=new MediaRecorder(stream);}catch{pending.getTracks().forEach(t=>t.stop());return notify("Unsupported recording format.","warn");}
-  recorder=local;attemptVersion++;const thisId=current().id, thisMode=practiceMode;
+  discardAudio();
+  let pending;
+  try{pending=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});}
+  catch(e){return notify("Microphone permission was denied or the microphone is unavailable. Check Chrome site settings.","warn");}
+  stream=pending;
+  let chunks=[];
+  let local;
+  try{
+    const formats=["audio/webm;codecs=opus","audio/webm","audio/mp4"];
+    const mimeType=formats.find(type=>MediaRecorder.isTypeSupported?.(type));
+    local=new MediaRecorder(stream,mimeType?{mimeType}:undefined);
+  }catch(e){
+    pending.getTracks().forEach(t=>t.stop());stream=null;
+    return notify("This browser could not create an audio recording. Try the latest Chrome.","warn");
+  }
+  recorder=local;
+  attemptVersion++;
+  const thisId=current().id,thisMode=practiceMode;
   local.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
+  local.onerror=()=>notify("The browser had a problem recording audio. Please try again.","warn");
   local.onstop=()=>{
     pending.getTracks().forEach(t=>t.stop());stream=null;
-    const blob=new Blob(chunks,{type:local.mimeType||"audio/webm"});
-    if(blob.size&&thisId===current()?.id){
-      recordingURL=URL.createObjectURL(blob);recordedFor=thisId+"|"+thisMode;
-      playbackAudio.src=recordingURL;
-      playbackAudio.hidden=false;
-      playbackAudio.load();
-      if(mode==="lesson")lessonPracticed.add(thisId);
-      $("replay").disabled=false;
-      updateLessonStatus();
-      recognitionBusy=false;
-      recognizerFailure=`Your recording is ready. Press My voice to replay it. When you are ready, press Check my ${thisMode} and say it once more for automatic recognition.`;
-      notify("Recording saved. You can now replay your voice.", "ok");
-      showTranscript();enableControls();
-    }else notify("No usable recording was captured.","warn");
+    const blobType=local.mimeType||chunks.find(x=>x.type)?.type||"audio/webm";
+    const blob=new Blob(chunks,{type:blobType});
+    if(!blob.size){
+      notify("No audio was captured. Check that the correct microphone is selected in Chrome, then try again.","warn");
+      return;
+    }
+    if(thisId!==current()?.id||thisMode!==practiceMode)return;
+    recordingURL=URL.createObjectURL(blob);
+    recordedFor=thisId+"|"+thisMode;
+    if(!playbackAudio){
+      notify("The audio player could not be found. Refresh the page and try again.","warn");
+      return;
+    }
+    playbackAudio.pause();
+    playbackAudio.src=recordingURL;
+    playbackAudio.hidden=false;
+    playbackAudio.load();
+    playbackAudio.onerror=()=>notify("Your recording was captured, but this browser could not play it. Try Chrome and record again.","warn");
+    if(mode==="lesson")lessonPracticed.add(thisId);
+    $("replay").disabled=false;
+    updateLessonStatus();
+    recognizerFailure=recognizedText===null
+      ?`Recording saved (${Math.round(blob.size/1024)} KB). Press My voice to replay it. Then press Check my ${thisMode}, wait for “Listening now”, and say it again.`
+      :recognizerFailure;
+    notify(`Recording saved (${Math.round(blob.size/1024)} KB). Use the audio player below to hear it.`,"ok");
+    showTranscript();enableControls();
   };
-  local.start();$("record").textContent="■ Stop";
-  notify(`Recording… say the ${practiceMode}, then press Stop. Replay it with My voice, then use Check my ${practiceMode} when you are ready.`);
+  local.start(250);
+  $("record").textContent="■ Stop";
+  notify(`Recording… say the ${practiceMode}, then press Stop. Your voice will be saved for replay.`);
 }
-function replay(){
-  if(!recordingForCurrent()||!recordingURL||!playbackAudio)return notify("Record first.","warn");
-  stopRecognition();
-  enableControls();
-  playbackAudio.pause();
-  playbackAudio.currentTime=0;
-  const result=playbackAudio.play();
-  if(result?.catch)result.catch(()=>notify("Playback was blocked. Use the audio player below the buttons, or check your browser's sound output.","warn"));
+async function replay(){
+  if(!recordingForCurrent()||!recordingURL||!playbackAudio)return notify("Record the word first.","warn");
+  try{
+    playbackAudio.pause();
+    playbackAudio.currentTime=0;
+    await playbackAudio.play();
+    notify("Playing your recording.","ok");
+  }catch(e){
+    notify(`Playback could not start (${e?.name||"browser error"}). Use the audio player's own Play control below.`,"warn");
+  }
 }
 function step(direction){
   if(recorder?.state==="recording")return notify("Stop recording before changing words.","warn");
