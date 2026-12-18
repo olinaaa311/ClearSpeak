@@ -502,10 +502,9 @@ function startRecognition({retry=false}={}){
 }
 function checkWordAgain(){
   if(!recordingForCurrent())return notify(`Record the ${practiceMode} first.`,"warn");
-  if((playbackAudio&&!playbackAudio.paused)||(replayAudio&&!replayAudio.paused))
-    return notify("Finish listening to your recording before the automatic check.","warn");
+  if((playbackAudio&&!playbackAudio.paused)||(replayAudio&&!replayAudio.paused))return notify("Finish listening to your recording before the automatic check.","warn");
   if(recognitionBusy)return;
-  // Start recognition only after recording has stopped and released the microphone.
+  // This is a NEW live microphone check, not analysis of the saved audio Blob.
   notify(`Say the ${practiceMode} once more. Chrome will try to recognize it.`);
   startRecognition({retry:true});
 }
