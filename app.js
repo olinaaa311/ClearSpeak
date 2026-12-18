@@ -309,22 +309,27 @@ async function review(kind){
 function preferredEnglishVoice(){
   const voices=speechSynthesis.getVoices();
   const english=voices.filter(v=>/^en([_-]|$)/i.test(v.lang||""));
+  // Prefer familiar, natural-sounding English system voices when available.
   const preferredNames=[
-    /Google US English/i,
-    /Samantha/i,
     /Ava/i,
+    /Samantha/i,
+    /Allison/i,
     /Jenny/i,
     /Aria/i,
     /Microsoft.*Natural/i,
+    /Google US English/i,
     /Alex/i,
-    /Allison/i,
     /Susan/i
   ];
   for(const pattern of preferredNames){
     const match=english.find(v=>pattern.test(v.name||""));
     if(match)return match;
   }
-  return english.find(v=>/^en-US\b/i.test(v.lang||""))||english[0]||null;
+  return english.find(v=>/^en-US\\b/i.test(v.lang||"")&&v.localService)
+    ||english.find(v=>/^en-US\\b/i.test(v.lang||""))
+    ||english.find(v=>v.localService)
+    ||english[0]
+    ||null;
 }
 function playModel(){
   if(!current())return;
@@ -342,7 +347,7 @@ function playModel(){
     const voice=preferredEnglishVoice();
     if(voice){u.voice=voice;u.lang=voice.lang;}
     else u.lang="en-US";
-    u.rate=.94;
+    u.rate=1;
     u.pitch=1;
     u.volume=1;
     u.onerror=()=>notify("The English model voice could not play. Check your browser's speech settings.","warn");
