@@ -14,7 +14,7 @@ let lessonPracticed = new Set(), completedLessons = new Set();
 let savedIds = new Set(), totalAttempts = 0, closeAttempts = 0;
 let historyPage = 0, historyDone = false, latestRows = [];
 const PAGE_SIZE = 10;
-let recorder = null, stream = null, recordingURL = null, recordedFor = null, playbackAudio = null, replayAudio = null;
+let recorder = null, stream = null, recordingURL = null, recordedFor = null, playbackAudio = null;
 let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVersion = 0;
 let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
 let savingRecognitionRun = -1, manuallyReviewed = false;
@@ -148,8 +148,7 @@ function stopRecognition(){
 }
 function discardAudio(){
   stopRecognition();
-  if(replayAudio){replayAudio.pause();replayAudio.src="";replayAudio=null;}
-  if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio.hidden=true;}
+  if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio=null;}
   if(recordingURL){URL.revokeObjectURL(recordingURL);recordingURL=null;}
   recordedFor=null;recognizedText=null;recognizerFailure="";
   lastSavedRecognitionRun=-1;savingRecognitionRun=-1;manuallyReviewed=false;
@@ -415,88 +414,40 @@ async function saveRecognizedAttempt(run){
 }
 function startRecognition({retry=false}={}){
   stopRecognition();recognizedText=null;recognizerFailure="";
-  let interimTranscript="";
   const Type=window.SpeechRecognition||window.webkitSpeechRecognition;
   if(!Type){
-    recognizerFailure="Automatic speech recognition is not supported in this browser. Please use the latest Chrome, or use the manual review buttons.";
+    recognizerFailure="Automatic word recognition isn't available in this browser. Try a recent Chrome browser, or use the manual review buttons.";
     showTranscript();enableControls();return;
   }
   const run=recognitionRun, attempt=attemptVersion, wordId=current()?.id, targetMode=practiceMode;
   try{
     recognizer=new Type();
-    recognizer.lang="en-US";
-    recognizer.interimResults=true;
-    recognizer.continuous=false;
-    recognizer.maxAlternatives=3;
-    recognitionBusy=true;
-    showTranscript();enableControls();
-    recognizer.onstart=()=>{
-      if(run!==recognitionRun||attempt!==attemptVersion)return;
-      const el=$("recognitionFeedback");
-      el.className="notice";
-      el.textContent=`Listening now. Say the ${targetMode} once at a natural pace.`;
-    };
-    recognizer.onaudiostart=()=>{
-      if(run!==recognitionRun||attempt!==attemptVersion)return;
-      const el=$("recognitionFeedback");
-      el.className="notice";
-      el.textContent="Microphone connected. Speak now…";
-    };
-    recognizer.onspeechstart=()=>{
-      if(run!==recognitionRun||attempt!==attemptVersion)return;
-      const el=$("recognitionFeedback");
-      el.className="notice";
-      el.textContent="Speech detected. Keep speaking naturally…";
-    };
+    recognizer.lang="en-US";recognizer.interimResults=false;recognizer.continuous=false;recognizer.maxAlternatives=1;
+    recognitionBusy=true;showTranscript();enableControls();
     recognizer.onresult=event=>{
       if(run!==recognitionRun||attempt!==attemptVersion||wordId!==current()?.id||targetMode!==practiceMode)return;
-      let finalText="";
-      for(let i=event.resultIndex;i<event.results.length;i++){
-        const result=event.results[i];
-        const choices=Array.from(result).map(x=>String(x.transcript||"").trim()).filter(Boolean);
-        if(result.isFinal&&choices.length){
-          finalText=choices.find(x=>isRecognitionMatch(x,targetText()))||choices[0];
-        }else if(choices.length){
-          interimTranscript=choices[0];
-        }
-      }
-      if(finalText){
-        recognizedText=finalText;
-        recognitionBusy=false;showTranscript();enableControls();
-        void saveRecognizedAttempt(run);
-      }else if(interimTranscript){
-        const el=$("recognitionFeedback");
-        el.className="notice";
-        el.textContent=`I heard: “${interimTranscript}”…`;
-      }
+      const transcript=event.results?.[0]?.[0]?.transcript?.trim();
+      if(!transcript)return;
+      recognizedText=transcript;
+      recognitionBusy=false;showTranscript();enableControls();
+      void saveRecognizedAttempt(run);
     };
     recognizer.onerror=event=>{
       if(run!==recognitionRun||attempt!==attemptVersion)return;
-      const errors={
-        "no-speech":"No speech was detected. Press Check my word again, wait until you see “Listening now”, then say the word.",
-        "not-allowed":"Chrome blocked microphone access for speech recognition. Allow microphone access for this website in Chrome's site settings.",
-        "service-not-allowed":"Chrome's speech recognition service is unavailable. Check your connection and try again.",
-        "audio-capture":"The microphone is busy or unavailable. Close other apps using it, then try again.",
-        "network":"Chrome could not reach its speech recognition service. Check your internet connection.",
-        "language-not-supported":"English speech recognition is unavailable on this device."
-      };
-      recognizerFailure=errors[event.error]||`Speech recognition stopped (${event.error}). Please try again.`;
+      const errors={"no-speech":"No clear word was heard. Try Check my word and speak again.","not-allowed":"Speech recognition permission was blocked. Check Chrome's microphone permission.","audio-capture":"The microphone wasn't available for recognition.","network":"Speech recognition couldn't reach its service. Check your internet connection.","language-not-supported":"English recognition is unavailable on this device."};
+      recognizerFailure=errors[event.error]||`Speech recognition unavailable (${event.error}). Try Check my word again.`;
       recognitionBusy=false;showTranscript();enableControls();
     };
     recognizer.onend=()=>{
       if(run!==recognitionRun||attempt!==attemptVersion)return;
-      if(recognizedText===null&&interimTranscript){
-        recognizedText=interimTranscript;
-        void saveRecognizedAttempt(run);
-      }
       recognitionBusy=false;
-      if(recognizedText===null&&!recognizerFailure)recognizerFailure="The browser did not return a transcript. Try again and wait for “Listening now” before speaking.";
+      if(recognizedText===null&&!recognizerFailure)recognizerFailure="The browser did not return a word. Choose Check my word to try again.";
       showTranscript();enableControls();
     };
     recognizer.start();
   }catch(e){
     recognitionBusy=false;
-    recognizerFailure=`Couldn't start speech recognition (${e?.name||"browser error"}). Check Chrome's microphone permission and try again.`;
+    recognizerFailure="Couldn't start word recognition. Use Check my word again, or compare manually.";
     showTranscript();enableControls();
   }
 }
@@ -524,9 +475,6 @@ async function toggleRecord(){
     const blob=new Blob(chunks,{type:local.mimeType||"audio/webm"});
     if(blob.size&&thisId===current()?.id){
       recordingURL=URL.createObjectURL(blob);recordedFor=thisId+"|"+thisMode;
-      playbackAudio.src=recordingURL;
-      playbackAudio.hidden=false;
-      playbackAudio.load();
       if(mode==="lesson")lessonPracticed.add(thisId);
       $("replay").disabled=false;
       updateLessonStatus();
@@ -537,18 +485,17 @@ async function toggleRecord(){
     }else notify("No usable recording was captured.","warn");
   };
   local.start();$("record").textContent="■ Stop";
-  notify(`Recording… say the ${practiceMode}, then press Stop. Replay it with My voice, then use Check my ${practiceMode} when you are ready.`);
+  notify(`Recording… say the ${practiceMode}, then press Stop. Afterward, say it once more for the automatic speech check.`);
 }
 function replay(){
   if(!recordingForCurrent()||!recordingURL)return notify("Record first.","warn");
   stopRecognition();
-  if(replayAudio){replayAudio.pause();replayAudio.src="";}
-  replayAudio=new Audio(recordingURL);
-  replayAudio.preload="auto";
-  replayAudio.volume=1;
-  replayAudio.onplay=()=>notify("Playing your recording.","ok");
-  replayAudio.onerror=()=>notify("Your recording could not be played. Please record again.","warn");
-  const result=replayAudio.play();
+  if(playbackAudio){playbackAudio.pause();playbackAudio.currentTime=0;}
+  playbackAudio=new Audio(recordingURL);
+  playbackAudio.preload="auto";
+  playbackAudio.onplay=()=>notify("Playing your recording.","ok");
+  playbackAudio.onerror=()=>notify("Your recording could not be played. Please record again.","warn");
+  const result=playbackAudio.play();
   if(result?.catch)result.catch(()=>notify("Playback was blocked. Check your browser's sound output and try again.","warn"));
 }
 function step(direction){
@@ -585,7 +532,6 @@ async function clearAll(){
   showCloud("Practice history is append-only for evidence. You can remove individual saved words or request account/data deletion from the project owner.");
 }
 function hook(){
-  playbackAudio=$("voicePlayback");
   document.querySelectorAll("nav button").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.page)));
   $("startPractice").onclick=startQuickLesson;
   $("openSaved").onclick=()=>navigate("progress");
