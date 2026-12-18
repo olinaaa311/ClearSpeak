@@ -14,7 +14,7 @@ let lessonPracticed = new Set(), completedLessons = new Set();
 let savedIds = new Set(), totalAttempts = 0, closeAttempts = 0;
 let historyPage = 0, historyDone = false, latestRows = [];
 const PAGE_SIZE = 10;
-let recorder = null, stream = null, recordingURL = null, recordedFor = null, playbackAudio = null;
+let recorder = null, stream = null, recordingURL = null, recordedFor = null;
 let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVersion = 0;
 let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
 let savingRecognitionRun = -1, manuallyReviewed = false;
@@ -148,7 +148,6 @@ function stopRecognition(){
 }
 function discardAudio(){
   stopRecognition();
-  if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio=null;}
   if(recordingURL){URL.revokeObjectURL(recordingURL);recordingURL=null;}
   recordedFor=null;recognizedText=null;recognizerFailure="";
   lastSavedRecognitionRun=-1;savingRecognitionRun=-1;manuallyReviewed=false;
@@ -310,47 +309,27 @@ async function review(kind){
 function preferredEnglishVoice(){
   const voices=speechSynthesis.getVoices();
   const english=voices.filter(v=>/^en([_-]|$)/i.test(v.lang||""));
-  // Prefer familiar, natural-sounding English system voices when available.
-  const preferredNames=[
-    /Ava/i,
-    /Samantha/i,
-    /Allison/i,
-    /Jenny/i,
-    /Aria/i,
-    /Microsoft.*Natural/i,
-    /Google US English/i,
-    /Alex/i,
-    /Susan/i
-  ];
+  const preferredNames=[/Ava/i,/Samantha/i,/Allison/i,/Jenny/i,/Aria/i,/Microsoft.*Natural/i,/Google US English/i,/Alex/i,/Susan/i];
   for(const pattern of preferredNames){
     const match=english.find(v=>pattern.test(v.name||""));
     if(match)return match;
   }
-  return english.find(v=>/^en-US\b/i.test(v.lang||"")&&v.localService)
-    ||english.find(v=>/^en-US\b/i.test(v.lang||""))
+  return english.find(v=>/^en-US\\b/i.test(v.lang||"")&&v.localService)
+    ||english.find(v=>/^en-US\\b/i.test(v.lang||""))
     ||english.find(v=>v.localService)
     ||english[0]
     ||null;
 }
 function playModel(){
   if(!current())return;
-  if(!("speechSynthesis" in window)){
-    if(current().model_audio_url){
-      const audio=new Audio(current().model_audio_url);
-      audio.play().catch(()=>notify("Model audio could not play.","warn"));
-      return;
-    }
-    return notify("This browser cannot play a model voice.","warn");
-  }
+  if(!("speechSynthesis" in window))return notify("This browser cannot play a model voice.","warn");
   const speak=()=>{
     speechSynthesis.cancel();
     const u=new SpeechSynthesisUtterance(targetText());
     const voice=preferredEnglishVoice();
     if(voice){u.voice=voice;u.lang=voice.lang;}
     else u.lang="en-US";
-    u.rate=1;
-    u.pitch=1;
-    u.volume=1;
+    u.rate=1;u.pitch=1;u.volume=1;
     u.onerror=()=>notify("The English model voice could not play. Check your browser's speech settings.","warn");
     speechSynthesis.speak(u);
   };
@@ -453,8 +432,7 @@ function startRecognition({retry=false}={}){
 }
 function checkWordAgain(){
   if(!recordingForCurrent())return notify(`Record the ${practiceMode} first.`,"warn");
-  if(playbackAudio&&!playbackAudio.paused)return notify("Finish listening to your recording before the automatic check.","warn");
-  if(recognitionBusy)return;
+  if(recognizer?.state==="recording")return;
   // This is a NEW live microphone check, not analysis of the saved audio Blob.
   notify(`Say the ${practiceMode} once more. Chrome will try to recognize it.`);
   startRecognition({retry:true});
@@ -478,26 +456,16 @@ async function toggleRecord(){
       if(mode==="lesson")lessonPracticed.add(thisId);
       $("replay").disabled=false;
       updateLessonStatus();
-      recognitionBusy=false;
-      recognizerFailure=`Your recording is ready. Press My voice to replay it. When you are ready, press Check my ${thisMode} and say it once more for automatic recognition.`;
-      notify("Recording saved. You can now replay your voice.", "ok");
+      notify(`Recorded! Replay your ${thisMode}, review the result, or try again.`,"ok");
       showTranscript();enableControls();
+      if(recognizedText!==null)void saveRecognizedAttempt(recognitionRun);
     }else notify("No usable recording was captured.","warn");
   };
   local.start();$("record").textContent="■ Stop";
-  notify(`Recording… say the ${practiceMode}, then press Stop. Afterward, say it once more for the automatic speech check.`);
+  notify(`Recording… say the ${practiceMode}, then press Stop. ClearSpeak will try to recognize it.`);
+  startRecognition();
 }
-function replay(){
-  if(!recordingForCurrent()||!recordingURL)return notify("Record first.","warn");
-  stopRecognition();
-  if(playbackAudio){playbackAudio.pause();playbackAudio.currentTime=0;}
-  playbackAudio=new Audio(recordingURL);
-  playbackAudio.preload="auto";
-  playbackAudio.onplay=()=>notify("Playing your recording.","ok");
-  playbackAudio.onerror=()=>notify("Your recording could not be played. Please record again.","warn");
-  const result=playbackAudio.play();
-  if(result?.catch)result.catch(()=>notify("Playback was blocked. Check your browser's sound output and try again.","warn"));
-}
+function replay(){if(!recordingForCurrent())return notify("Record first.","warn");new Audio(recordingURL).play().catch(()=>notify("Audio playback was blocked.","warn"));}
 function step(direction){
   if(recorder?.state==="recording")return notify("Stop recording before changing words.","warn");
   if(!wordList.length)return;
