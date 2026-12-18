@@ -325,8 +325,8 @@ function preferredEnglishVoice(){
     const match=english.find(v=>pattern.test(v.name||""));
     if(match)return match;
   }
-  return english.find(v=>/^en-US\\b/i.test(v.lang||"")&&v.localService)
-    ||english.find(v=>/^en-US\\b/i.test(v.lang||""))
+  return english.find(v=>/^en-US\b/i.test(v.lang||"")&&v.localService)
+    ||english.find(v=>/^en-US\b/i.test(v.lang||""))
     ||english.find(v=>v.localService)
     ||english[0]
     ||null;
