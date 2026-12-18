@@ -148,7 +148,7 @@ function stopRecognition(){
 }
 function discardAudio(){
   stopRecognition();
-  if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio=null;}
+  if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio.hidden=true;}
   if(recordingURL){URL.revokeObjectURL(recordingURL);recordingURL=null;}
   recordedFor=null;recognizedText=null;recognizerFailure="";
   lastSavedRecognitionRun=-1;savingRecognitionRun=-1;manuallyReviewed=false;
@@ -475,6 +475,9 @@ async function toggleRecord(){
     const blob=new Blob(chunks,{type:local.mimeType||"audio/webm"});
     if(blob.size&&thisId===current()?.id){
       recordingURL=URL.createObjectURL(blob);recordedFor=thisId+"|"+thisMode;
+      playbackAudio.src=recordingURL;
+      playbackAudio.hidden=false;
+      playbackAudio.load();
       if(mode==="lesson")lessonPracticed.add(thisId);
       $("replay").disabled=false;
       updateLessonStatus();
@@ -488,16 +491,13 @@ async function toggleRecord(){
   notify(`Recording… say the ${practiceMode}, then press Stop. Replay it with My voice, then use Check my ${practiceMode} when you are ready.`);
 }
 function replay(){
-  if(!recordingForCurrent()||!recordingURL)return notify("Record first.","warn");
+  if(!recordingForCurrent()||!recordingURL||!playbackAudio)return notify("Record first.","warn");
   stopRecognition();
   enableControls();
-  if(playbackAudio){playbackAudio.pause();playbackAudio.currentTime=0;}
-  playbackAudio=new Audio(recordingURL);
-  playbackAudio.preload="auto";
-  playbackAudio.onplay=()=>notify("Playing your recording.","ok");
-  playbackAudio.onerror=()=>notify("Your recording could not be played. Please record again.","warn");
+  playbackAudio.pause();
+  playbackAudio.currentTime=0;
   const result=playbackAudio.play();
-  if(result?.catch)result.catch(()=>notify("Playback was blocked. Check your browser's sound output and try again.","warn"));
+  if(result?.catch)result.catch(()=>notify("Playback was blocked. Use the audio player below the buttons, or check your browser's sound output.","warn"));
 }
 function step(direction){
   if(recorder?.state==="recording")return notify("Stop recording before changing words.","warn");
@@ -533,6 +533,7 @@ async function clearAll(){
   showCloud("Practice history is append-only for evidence. You can remove individual saved words or request account/data deletion from the project owner.");
 }
 function hook(){
+  playbackAudio=$("voicePlayback");
   document.querySelectorAll("nav button").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.page)));
   $("startPractice").onclick=startQuickLesson;
   $("openSaved").onclick=()=>navigate("progress");
