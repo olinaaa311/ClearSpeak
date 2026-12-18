@@ -485,11 +485,12 @@ async function toggleRecord(){
     }else notify("No usable recording was captured.","warn");
   };
   local.start();$("record").textContent="■ Stop";
-  notify(`Recording… say the ${practiceMode}, then press Stop. Afterward, say it once more for the automatic speech check.`);
+  notify(`Recording… say the ${practiceMode}, then press Stop. Replay it with My voice, then use Check my ${practiceMode} when you are ready.`);
 }
 function replay(){
   if(!recordingForCurrent()||!recordingURL)return notify("Record first.","warn");
   stopRecognition();
+  enableControls();
   if(playbackAudio){playbackAudio.pause();playbackAudio.currentTime=0;}
   playbackAudio=new Audio(recordingURL);
   playbackAudio.preload="auto";
