@@ -19,7 +19,7 @@ let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVer
 let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
 let savingRecognitionRun = -1, manuallyReviewed = false;
 let asrPipelinePromise = null;
-let recordingBlob = null, recordingStats = null, selectedMicDeviceId = "";
+let recordingBlob = null, recordingStats = null, selectedMicDeviceId = "", micSelectionWasManual = false;
 let micAudioContext = null, micAnalyser = null, micMeterFrame = 0, micPeakLevel = 0;
 
 function showCloud(message, isError=false) {
@@ -152,33 +152,51 @@ function stopRecognition(){
 function isVirtualMicrophoneLabel(label){
   return /(virtual|teams audio device|blackhole|soundflower|loopback|vb-audio)/i.test(label||"");
 }
+function isBuiltInMicrophoneLabel(label){
+  return /(macbook|built[ -]?in|internal|laptop.*microphone|microphone.*array|array.*microphone)/i.test(label||"");
+}
 async function refreshMicrophoneChoices(preferredId=""){
   const select=$("micInput");
   if(!select||!navigator.mediaDevices?.enumerateDevices)return;
   try{
     const devices=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==="audioinput");
-    const wanted=preferredId||selectedMicDeviceId||select.value;
+    const currentId=preferredId||selectedMicDeviceId||select.value;
+    const currentDevice=devices.find(d=>d.deviceId===currentId);
+    const builtInDevice=devices.find(d=>!isVirtualMicrophoneLabel(d.label)&&isBuiltInMicrophoneLabel(d.label));
+    const firstPhysicalDevice=devices.find(d=>!isVirtualMicrophoneLabel(d.label));
+    let wanted="";
+    if(micSelectionWasManual){
+      wanted=currentDevice?.deviceId||"";
+    }else if(builtInDevice){
+      wanted=builtInDevice.deviceId;
+    }else if(currentDevice&&!isVirtualMicrophoneLabel(currentDevice.label)){
+      wanted=currentDevice.deviceId;
+    }else if(firstPhysicalDevice){
+      wanted=firstPhysicalDevice.deviceId;
+    }
     devices.sort((a,b)=>Number(isVirtualMicrophoneLabel(a.label))-Number(isVirtualMicrophoneLabel(b.label)));
     select.replaceChildren();
     const fallback=document.createElement("option");
-    fallback.value="";fallback.textContent="System default microphone";
+    fallback.value="";
+    fallback.textContent="System default microphone";
     select.append(fallback);
     devices.forEach((device,i)=>{
       const option=document.createElement("option");
       option.value=device.deviceId;
-      const label=device.label||`Microphone ${i+1} (grant permission first)`;
-      option.textContent=isVirtualMicrophoneLabel(label)?`${label} — virtual input`:label;
+      const label=device.label||("Microphone "+(i+1)+" (grant permission first)");
+      option.textContent=isVirtualMicrophoneLabel(label)?(label+" — virtual input"):label;
       select.append(option);
     });
-    if(wanted&&devices.some(d=>d.deviceId===wanted))select.value=wanted;
-    else select.value="";
+    select.value=wanted;
     selectedMicDeviceId=select.value;
-    const activeLabel=select.selectedOptions[0]?.textContent||"";
+    const activeDevice=devices.find(d=>d.deviceId===selectedMicDeviceId);
     const status=$("micLevelText");
-    if(status&&isVirtualMicrophoneLabel(activeLabel)){
-      status.textContent="Virtual microphone selected. Choose your Mac's built-in microphone instead.";
+    if(status&&activeDevice&&isBuiltInMicrophoneLabel(activeDevice.label)){
+      status.textContent="Using your computer's built-in microphone.";
+    }else if(status&&activeDevice&&isVirtualMicrophoneLabel(activeDevice.label)){
+      status.textContent="Virtual microphone selected. Choose your computer's built-in microphone instead.";
     }else if(status&&devices.length&&devices.every(d=>isVirtualMicrophoneLabel(d.label))){
-      status.textContent="Only virtual microphones found. Set MacBook Microphone in macOS Sound > Input, then Refresh.";
+      status.textContent="No physical microphone found. Check your computer's Sound > Input settings.";
     }
   }catch{
     const status=$("micLevelText");
@@ -202,7 +220,31 @@ async function acquireMicrophone(){
       notify("That microphone is unavailable. Trying the system default…","warn");
     }
   }
-  return navigator.mediaDevices.getUserMedia({audio});
+  const defaultStream=await navigator.mediaDevices.getUserMedia({audio});
+  if(!micSelectionWasManual){
+    try{
+      const devices=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==="audioinput");
+      const builtInDevice=devices.find(d=>!isVirtualMicrophoneLabel(d.label)&&isBuiltInMicrophoneLabel(d.label));
+      const activeId=defaultStream.getAudioTracks()[0]?.getSettings?.().deviceId||"";
+      if(builtInDevice?.deviceId&&builtInDevice.deviceId!==activeId){
+        try{
+          const builtInStream=await navigator.mediaDevices.getUserMedia({
+            audio:{...audio,deviceId:{exact:builtInDevice.deviceId}}
+          });
+          defaultStream.getTracks().forEach(track=>track.stop());
+          selectedMicDeviceId=builtInDevice.deviceId;
+          const select=$("micInput");
+          if(select)select.value=builtInDevice.deviceId;
+          return builtInStream;
+        }catch{
+          // Keep the working system-default stream if the built-in input cannot be opened.
+        }
+      }
+    }catch{
+      // Device labels may remain hidden until permission is granted; use the system default.
+    }
+  }
+  return defaultStream;
 }
 async function measureRecordingLevel(blob){
   const Ctx=window.AudioContext||window.webkitAudioContext;
@@ -832,12 +874,13 @@ function hook(){
   $("playModel").onclick=playModel;$("record").onclick=toggleRecord;$("replay").onclick=replay;
   $("testSpeakers").onclick=testSpeakers;
   $("micInput").onchange=()=>{
+    micSelectionWasManual=true;
     selectedMicDeviceId=$("micInput").value;
     const selected=$("micInput").selectedOptions[0]?.textContent||"System default microphone";
     if(isVirtualMicrophoneLabel(selected)){
-      notify("That is a virtual audio device, not your Mac's built-in microphone. Choose MacBook Microphone or Built-in Microphone if available.","warn");
+      notify("That is a virtual audio device. Choose your computer's built-in microphone if available.","warn");
     }else{
-      notify(`Microphone selected: ${selected}. Record a short test to check its input level.`);
+      notify("Microphone selected: "+selected+". Record a short test to check its input level.");
     }
   };
   $("refreshMicInputs").onclick=()=>refreshMicrophoneChoices().then(()=>notify("Microphone list refreshed."));
