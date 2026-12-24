@@ -153,7 +153,7 @@ function isVirtualMicrophoneLabel(label){
   return /(virtual|teams audio device|blackhole|soundflower|loopback|vb-audio)/i.test(label||"");
 }
 function isBuiltInMicrophoneLabel(label){
-  return /(macbook|built[ -]?in|internal|laptop.*microphone|microphone.*array|array.*microphone)/i.test(label||"");
+  return /(mac\s*input\s*mic|macbook|built[ -]?in|internal|laptop.*microphone|microphone.*array|array.*microphone)/i.test(label||"");
 }
 async function refreshMicrophoneChoices(preferredId=""){
   const select=$("micInput");
@@ -163,7 +163,7 @@ async function refreshMicrophoneChoices(preferredId=""){
     const currentId=preferredId||selectedMicDeviceId||select.value;
     const currentDevice=devices.find(d=>d.deviceId===currentId);
     const builtInDevice=devices.find(d=>!isVirtualMicrophoneLabel(d.label)&&isBuiltInMicrophoneLabel(d.label));
-    const firstPhysicalDevice=devices.find(d=>!isVirtualMicrophoneLabel(d.label));
+    const firstPhysicalDevice=devices.find(d=>Boolean(d.label)&&!isVirtualMicrophoneLabel(d.label));
     let wanted="";
     if(micSelectionWasManual){
       wanted=currentDevice?.deviceId||"";
