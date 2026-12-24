@@ -19,7 +19,8 @@ let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVer
 let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
 let savingRecognitionRun = -1, manuallyReviewed = false;
 let asrPipelinePromise = null;
-let recordingBlob = null, micAudioContext = null, micAnalyser = null, micMeterFrame = 0, micPeakLevel = 0;
+let recordingBlob = null, recordingStats = null, selectedMicDeviceId = "";
+let micAudioContext = null, micAnalyser = null, micMeterFrame = 0, micPeakLevel = 0;
 
 function showCloud(message, isError=false) {
   $("cloudStatus").textContent=message;
@@ -148,6 +149,68 @@ function stopRecognition(){
   recognizer=null;
   recognitionBusy=false;
 }
+async function refreshMicrophoneChoices(preferredId=""){
+  const select=$("micInput");
+  if(!select||!navigator.mediaDevices?.enumerateDevices)return;
+  try{
+    const devices=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==="audioinput");
+    const wanted=preferredId||selectedMicDeviceId||select.value;
+    select.replaceChildren();
+    const fallback=document.createElement("option");
+    fallback.value="";fallback.textContent="System default microphone";
+    select.append(fallback);
+    devices.forEach((device,i)=>{
+      const option=document.createElement("option");
+      option.value=device.deviceId;
+      option.textContent=device.label||`Microphone ${i+1} (grant permission first)`;
+      select.append(option);
+    });
+    if(wanted&&devices.some(d=>d.deviceId===wanted))select.value=wanted;
+    else select.value="";
+    selectedMicDeviceId=select.value;
+  }catch{
+    const status=$("micLevelText");
+    if(status)status.textContent="Could not list microphones";
+  }
+}
+async function acquireMicrophone(){
+  const audio={
+    channelCount:{ideal:1},
+    echoCancellation:true,
+    noiseSuppression:true,
+    autoGainControl:true
+  };
+  if(selectedMicDeviceId){
+    try{
+      return await navigator.mediaDevices.getUserMedia({
+        audio:{...audio,deviceId:{exact:selectedMicDeviceId}}
+      });
+    }catch(error){
+      if(error?.name!=="OverconstrainedError"&&error?.name!=="NotFoundError")throw error;
+      notify("That microphone is unavailable. Trying the system default…","warn");
+    }
+  }
+  return navigator.mediaDevices.getUserMedia({audio});
+}
+async function measureRecordingLevel(blob){
+  const Ctx=window.AudioContext||window.webkitAudioContext;
+  if(!Ctx||!blob)return null;
+  const ctx=new Ctx();
+  try{
+    const buffer=await ctx.decodeAudioData(await blob.arrayBuffer());
+    let peak=0,sum=0,count=0;
+    for(let channel=0;channel<buffer.numberOfChannels;channel++){
+      const data=buffer.getChannelData(channel);
+      for(let i=0;i<data.length;i++){
+        const value=Math.abs(data[i]);
+        if(value>peak)peak=value;
+        sum+=data[i]*data[i];count++;
+      }
+    }
+    const rms=count?Math.sqrt(sum/count):0;
+    return {peak,rms,duration:buffer.duration,level:Math.min(100,Math.round(peak*100))};
+  }finally{ctx.close().catch(()=>{});}
+}
 function stopMicMeter(){
   if(micMeterFrame)cancelAnimationFrame(micMeterFrame);
   micMeterFrame=0;
@@ -160,6 +223,15 @@ function stopMicMeter(){
 }
 async function startMicMeter(mediaStream){
   stopMicMeter();micPeakLevel=0;
+  const track=mediaStream.getAudioTracks()[0];
+  const deviceName=track?.label||"Selected microphone";
+  const status=$("micLevelText");
+  if(status)status.textContent=`Using ${deviceName} · speak now`;
+  if(track){
+    track.onmute=()=>{if(status)status.textContent="Microphone input muted by the browser";};
+    track.onunmute=()=>{if(status)status.textContent=`Using ${deviceName} · speak now`;};
+    track.onended=()=>{if(status)status.textContent="Microphone disconnected";};
+  }
   const Ctx=window.AudioContext||window.webkitAudioContext;
   if(!Ctx)return;
   try{
@@ -167,30 +239,32 @@ async function startMicMeter(mediaStream){
     await micAudioContext.resume();
     const source=micAudioContext.createMediaStreamSource(mediaStream);
     micAnalyser=micAudioContext.createAnalyser();
-    micAnalyser.fftSize=512;
+    micAnalyser.fftSize=1024;
     source.connect(micAnalyser);
-    const samples=new Uint8Array(micAnalyser.fftSize);
+    const samples=new Float32Array(micAnalyser.fftSize);
     const tick=()=>{
       if(!micAnalyser)return;
-      micAnalyser.getByteTimeDomainData(samples);
+      micAnalyser.getFloatTimeDomainData(samples);
       let sum=0;
-      for(let i=0;i<samples.length;i++){const v=(samples[i]-128)/128;sum+=v*v;}
-      const level=Math.min(100,Math.round(Math.sqrt(sum/samples.length)*400));
+      for(let i=0;i<samples.length;i++)sum+=samples[i]*samples[i];
+      const rms=Math.sqrt(sum/samples.length);
+      const level=Math.min(100,Math.round(rms*700));
       micPeakLevel=Math.max(micPeakLevel,level);
       const fill=$("micLevelFill"),label=$("micLevelText");
       if(fill)fill.style.width=level+"%";
-      if(label)label.textContent=level<3?"Speak near the microphone":`Microphone picking up sound · ${level}%`;
+      if(label)label.textContent=level<2
+        ?`Using ${deviceName} · no sound detected yet`
+        :`Using ${deviceName} · sound detected ${level}%`;
       micMeterFrame=requestAnimationFrame(tick);
     };
     tick();
   }catch{
     stopMicMeter();
-    const label=$("micLevelText");
-    if(label)label.textContent="Live meter unavailable";
+    if(status)status.textContent="Live meter unavailable";
   }
 }
 function discardAudio(){
-  stopRecognition();stopMicMeter();recordingBlob=null;
+  stopRecognition();stopMicMeter();recordingBlob=null;recordingStats=null;
   if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio.hidden=true;}
   if(recordingURL){URL.revokeObjectURL(recordingURL);recordingURL=null;}
   recordedFor=null;recognizedText=null;recognizerFailure="";
@@ -557,6 +631,11 @@ async function checkWordAgain(){
   if(!recordingForCurrent())return notify("Record the "+practiceMode+" first.","warn");
   if(recorder?.state==="recording")return notify("Press Stop before checking the recording.","warn");
   if(recognitionBusy)return;
+  if(recordingStats&&recordingStats.peak<0.004){
+    recognizerFailure="This recording is almost silent, so the speech result would be unreliable. Choose another microphone, check its input level, and record again.";
+    showTranscript();enableControls();
+    return notify("No clear microphone signal was captured. I did not send silence to speech recognition.","warn");
+  }
   stopRecognition();
   const run=recognitionRun, attempt=attemptVersion, wordId=current()?.id;
   const targetMode=practiceMode, audioURL=recordingURL;
@@ -593,9 +672,12 @@ async function toggleRecord(){
   if(!current())return;
   if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder==="undefined")return notify("Microphone recording requires HTTPS or localhost in a supported browser.","warn");
   discardAudio();let pending;
-  try{pending=await navigator.mediaDevices.getUserMedia({audio:{
-    channelCount:{ideal:1},echoCancellation:true,noiseSuppression:false,autoGainControl:true
-  }});}
+  try{
+    pending=await acquireMicrophone();
+    const activeTrack=pending.getAudioTracks()[0];
+    const activeId=activeTrack?.getSettings?.().deviceId||"";
+    await refreshMicrophoneChoices(activeId);
+  }
   catch{return notify("Microphone not available or permission denied.","warn");}
   stream=pending;let chunks=[];let local;
   try{
@@ -605,12 +687,13 @@ async function toggleRecord(){
   }catch{pending.getTracks().forEach(t=>t.stop());return notify("Unsupported recording format.","warn");}
   recorder=local;attemptVersion++;const thisId=current().id, thisMode=practiceMode;
   local.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
-  local.onstop=()=>{
+  local.onstop=async()=>{
     stopMicMeter();
     pending.getTracks().forEach(t=>t.stop());stream=null;
     const blob=new Blob(chunks,{type:local.mimeType||chunks[0]?.type||"audio/webm"});
     if(blob.size&&thisId===current()?.id){
       recordingBlob=blob;
+      recordingStats=await measureRecordingLevel(blob).catch(()=>null);
       if(recordingURL)URL.revokeObjectURL(recordingURL);
       recordingURL=URL.createObjectURL(blob);recordedFor=thisId+"|"+thisMode;
       playbackAudio.pause();
@@ -626,10 +709,13 @@ async function toggleRecord(){
       recognitionBusy=false;
       recognizerFailure="Your recording is ready. Press Check my "+thisMode+" to analyse this recording. You do not need to speak again.";
       const kb=Math.max(1,Math.round(blob.size/1024));
+      const measured=recordingStats?.level??micPeakLevel;
       const meter=$("micLevelText");
-      if(meter)meter.textContent=`Captured ${kb} KB · peak microphone level ${micPeakLevel}%`;
-      notify(micPeakLevel<3
-        ? "Recording saved, but the microphone level was very low. Check your Mac input volume and selected microphone."
+      if(meter)meter.textContent=recordingStats
+        ?`Captured ${kb} KB · audio peak ${recordingStats.level}% · ${recordingStats.duration.toFixed(1)}s`
+        :`Captured ${kb} KB · live mic peak ${micPeakLevel}%`;
+      notify(measured<2
+        ? "This recording is almost silent. Choose another microphone from the list, then record again."
         : "Recording saved. Use My voice or the player to hear it.", "ok");
       showTranscript();enableControls();
     }else notify("No usable recording was captured.","warn");
@@ -733,6 +819,14 @@ function hook(){
   $("openSaved").onclick=()=>navigate("progress");
   $("playModel").onclick=playModel;$("record").onclick=toggleRecord;$("replay").onclick=replay;
   $("testSpeakers").onclick=testSpeakers;
+  $("micInput").onchange=()=>{
+    selectedMicDeviceId=$("micInput").value;
+    const selected=$("micInput").selectedOptions[0]?.textContent||"System default microphone";
+    notify(`Microphone selected: ${selected}. Record a short test to check its input level.`);
+  };
+  $("refreshMicInputs").onclick=()=>refreshMicrophoneChoices().then(()=>notify("Microphone list refreshed."));
+  refreshMicrophoneChoices();
+  navigator.mediaDevices?.addEventListener?.("devicechange",()=>refreshMicrophoneChoices());
   $("checkWord").onclick=checkWordAgain;
   $("wordMode").onclick=()=>setPracticeMode("word");
   $("sentenceMode").onclick=()=>setPracticeMode("sentence");
