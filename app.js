@@ -18,6 +18,7 @@ let recorder = null, stream = null, recordingURL = null, recordedFor = null, pla
 let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVersion = 0;
 let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
 let savingRecognitionRun = -1, manuallyReviewed = false;
+let asrPipelinePromise = null;
 
 function showCloud(message, isError=false) {
   $("cloudStatus").textContent=message;
@@ -387,13 +388,13 @@ function showTranscript(){
     const item=practiceMode==="word"?"word":"sentence";
     const detail=practiceMode==="sentence"&&!match?sentenceWordCount(recognizedText,targetText()):null;
     el.className="notice "+(match?"ok":"warn");
-    el.textContent=`Browser heard: “${recognizedText}”\n${match?`✓ ${item==="word"?"Word":"Sentence"} recognized! It matches the target.`:`↻ Try again. ${detail?`The browser matched ${detail.matched} of ${detail.total} words in order.`:"The recognized word did not match."}`}\nRecognition can make mistakes and is not a detailed pronunciation score.${user?"\nResults are saved automatically when possible.":"\nSign in to save results to Progress."}`;
+    el.textContent=`ClearSpeak heard: “${recognizedText}”\n${match?`✓ ${item==="word"?"Word":"Sentence"} recognized! It matches the target.`:`↻ Try again. ${detail?`The model matched ${detail.matched} of ${detail.total} words in order.`:"The recognized word did not match."}`}\nThis checks the words recognised in your recording; it is not a detailed accent or pronunciation score.${user?"\nResults are saved automatically when possible.":"\nSign in to save results to Progress."}`;
   }else if(recognitionBusy){
     el.className="notice";
-    el.textContent="Listening for the word… Speak clearly, then stop or pause. Automatic checking may take a moment.";
+    el.textContent="Analysing your saved recording… You do not need to speak again.";
   }else{
     el.className="notice";
-    el.textContent=recognizerFailure||"No recognition result yet. Select Check my word and say it again, or use manual review.";
+    el.textContent=recognizerFailure||"Record the word, press Stop, then select Check my word to analyse that same recording.";
   }
 }
 async function saveRecognizedAttempt(run){
@@ -500,14 +501,50 @@ function startRecognition({retry=false}={}){
     showTranscript();enableControls();
   }
 }
-function checkWordAgain(){
-  if(!recordingForCurrent())return notify(`Record the ${practiceMode} first.`,"warn");
-  if((playbackAudio&&!playbackAudio.paused)||(replayAudio&&!replayAudio.paused))return notify("Finish listening to your recording before the automatic check.","warn");
-  if(recognitionBusy)return;
-  // This is a NEW live microphone check, not analysis of the saved audio Blob.
-  notify(`Say the ${practiceMode} once more. Chrome will try to recognize it.`);
-  startRecognition({retry:true});
+async function getRecordedAudioTranscriber(){
+  if(!asrPipelinePromise){
+    asrPipelinePromise=(async()=>{
+      // Run Whisper Tiny English in this browser. The recording itself is not uploaded.
+      const {pipeline,env}=await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1");
+      if(env)env.allowLocalModels=false;
+      return pipeline("automatic-speech-recognition","onnx-community/whisper-tiny.en",{dtype:"q8"});
+    })().catch(error=>{asrPipelinePromise=null;throw error;});
+  }
+  return asrPipelinePromise;
 }
+async function checkWordAgain(){
+  if(!recordingForCurrent())return notify("Record the "+practiceMode+" first.","warn");
+  if(recorder?.state==="recording")return notify("Press Stop before checking the recording.","warn");
+  if(recognitionBusy)return;
+  stopRecognition();
+  const run=recognitionRun, attempt=attemptVersion, wordId=current()?.id;
+  const targetMode=practiceMode, audioURL=recordingURL;
+  recognizedText=null;recognizerFailure="";recognitionBusy=true;
+  showTranscript();enableControls();
+  notify("Preparing the saved-recording checker. First use downloads the small English model; this may take a minute.");
+  try{
+    const transcriber=await getRecordedAudioTranscriber();
+    if(run!==recognitionRun||attempt!==attemptVersion||wordId!==current()?.id||targetMode!==practiceMode||audioURL!==recordingURL)return;
+    notify("Analysing the recording you already made…");
+    const output=await transcriber(audioURL,{language:"english",task:"transcribe"});
+    if(run!==recognitionRun||attempt!==attemptVersion||wordId!==current()?.id||targetMode!==practiceMode||audioURL!==recordingURL)return;
+    const transcript=String(Array.isArray(output)?output[0]?.text:output?.text||"").trim();
+    if(!transcript){
+      recognizerFailure="I couldn't make out that recording. Try recording again, speaking clearly and leaving a short pause before pressing Stop.";
+      recognitionBusy=false;showTranscript();enableControls();return;
+    }
+    recognizedText=transcript;recognizerFailure="";recognitionBusy=false;
+    showTranscript();enableControls();
+    await saveRecognizedAttempt(run);
+  }catch(error){
+    if(run!==recognitionRun)return;
+    recognitionBusy=false;
+    recognizerFailure="The saved recording could not be analysed: "+errorMessage(error)+". Check your internet connection and try again.";
+    showTranscript();enableControls();
+    notify("The recording check failed. Your audio is still available to replay.","warn");
+  }
+}
+
 async function toggleRecord(){
   if(recorder?.state==="recording"){recorder.stop();$("record").textContent="🎤 Record";return;}
   if(!current())return;
@@ -531,13 +568,13 @@ async function toggleRecord(){
       $("replay").disabled=false;
       updateLessonStatus();
       recognitionBusy=false;
-      recognizerFailure=`Your recording is ready. Press My voice to replay it. When you are ready, press Check my ${thisMode} and say it once more for automatic recognition.`;
+      recognizerFailure="Your recording is ready. Press Check my "+thisMode+" to analyse this recording. You do not need to speak again.";
       notify("Recording saved. You can now replay your voice.", "ok");
       showTranscript();enableControls();
     }else notify("No usable recording was captured.","warn");
   };
   local.start();$("record").textContent="■ Stop";
-  notify(`Recording… say the ${practiceMode}, then press Stop. Replay it with My voice, then use Check my ${practiceMode} when you are ready.`);
+  notify(`Recording… say the ${practiceMode}, then press Stop. Check my ${practiceMode} will analyse this same recording.`);
 }
 function replay(){
   if(!recordingForCurrent()||!recordingURL)return notify("Record first.","warn");
