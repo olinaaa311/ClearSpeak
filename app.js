@@ -506,7 +506,7 @@ async function getRecordedAudioTranscriber(){
       // Run Whisper Tiny English in this browser. The recording itself is not uploaded.
       const {pipeline,env}=await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1");
       if(env)env.allowLocalModels=false;
-      return pipeline("automatic-speech-recognition","Xenova/whisper-tiny.en",{dtype:"q8"});
+      return pipeline("automatic-speech-recognition","onnx-community/whisper-tiny.en",{dtype:"q8"});
     })().catch(error=>{asrPipelinePromise=null;throw error;});
   }
   return asrPipelinePromise;
