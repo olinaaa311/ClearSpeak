@@ -46,3 +46,19 @@ main{min-height:calc(100vh - 135px)}.page{display:none;padding-top:48px;padding-
 .mic-choice-row select{min-width:0;width:100%;border:1px solid #dce4ec;border-radius:9px;background:white;padding:8px 10px;color:#3e4a59;font:inherit;font-size:12px}
 .mic-meter-row{display:grid;grid-template-columns:90px minmax(60px,1fr) minmax(140px,auto);align-items:center;gap:10px;min-width:0}
 @media(max-width:620px){.audio-diagnostics{grid-template-columns:1fr}.mic-meter-row{grid-template-columns:1fr;gap:6px}.mic-choice-row{grid-template-columns:1fr 1fr}.mic-choice-row label{grid-column:1/-1}}
+
+/* Keep microphone controls readable in narrow practice columns. */
+.audio-diagnostics .mic-meter-panel{display:flex!important;flex-direction:column!important;align-items:stretch;gap:10px;min-width:0}
+.audio-diagnostics .mic-choice-row{display:grid;grid-template-columns:auto minmax(140px,1fr) auto;align-items:center;gap:9px;min-width:0}
+.audio-diagnostics .mic-meter-row{display:grid;grid-template-columns:82px minmax(100px,1fr);align-items:center;gap:7px 10px;min-width:0}
+.audio-diagnostics .mic-meter-row .mic-meter-track{grid-column:2;grid-row:1}
+.audio-diagnostics .mic-meter-row .mic-meter-text{grid-column:1/-1;grid-row:2;min-height:15px}
+.audio-diagnostics .mic-meter-row .mic-meter-heading{grid-column:1;grid-row:1}
+@media(max-width:620px){
+ .audio-diagnostics .mic-choice-row{grid-template-columns:1fr auto}
+ .audio-diagnostics .mic-choice-row label{grid-column:1/-1}
+ .audio-diagnostics .mic-meter-row{grid-template-columns:1fr;gap:6px}
+ .audio-diagnostics .mic-meter-row .mic-meter-track,
+ .audio-diagnostics .mic-meter-row .mic-meter-heading,
+ .audio-diagnostics .mic-meter-row .mic-meter-text{grid-column:1;grid-row:auto}
+}
