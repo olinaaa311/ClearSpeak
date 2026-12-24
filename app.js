@@ -19,6 +19,7 @@ let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVer
 let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
 let savingRecognitionRun = -1, manuallyReviewed = false;
 let asrPipelinePromise = null;
+let recordingBlob = null, micAudioContext = null, micAnalyser = null, micMeterFrame = 0, micPeakLevel = 0;
 
 function showCloud(message, isError=false) {
   $("cloudStatus").textContent=message;
@@ -147,8 +148,49 @@ function stopRecognition(){
   recognizer=null;
   recognitionBusy=false;
 }
+function stopMicMeter(){
+  if(micMeterFrame)cancelAnimationFrame(micMeterFrame);
+  micMeterFrame=0;
+  try{micAnalyser?.disconnect();}catch{}
+  micAnalyser=null;
+  if(micAudioContext){const ctx=micAudioContext;micAudioContext=null;ctx.close().catch(()=>{});}
+  const fill=$("micLevelFill"), label=$("micLevelText");
+  if(fill)fill.style.width="0%";
+  if(label)label.textContent="Microphone ready";
+}
+async function startMicMeter(mediaStream){
+  stopMicMeter();micPeakLevel=0;
+  const Ctx=window.AudioContext||window.webkitAudioContext;
+  if(!Ctx)return;
+  try{
+    micAudioContext=new Ctx();
+    await micAudioContext.resume();
+    const source=micAudioContext.createMediaStreamSource(mediaStream);
+    micAnalyser=micAudioContext.createAnalyser();
+    micAnalyser.fftSize=512;
+    source.connect(micAnalyser);
+    const samples=new Uint8Array(micAnalyser.fftSize);
+    const tick=()=>{
+      if(!micAnalyser)return;
+      micAnalyser.getByteTimeDomainData(samples);
+      let sum=0;
+      for(let i=0;i<samples.length;i++){const v=(samples[i]-128)/128;sum+=v*v;}
+      const level=Math.min(100,Math.round(Math.sqrt(sum/samples.length)*400));
+      micPeakLevel=Math.max(micPeakLevel,level);
+      const fill=$("micLevelFill"),label=$("micLevelText");
+      if(fill)fill.style.width=level+"%";
+      if(label)label.textContent=level<3?"Speak near the microphone":`Microphone picking up sound · ${level}%`;
+      micMeterFrame=requestAnimationFrame(tick);
+    };
+    tick();
+  }catch{
+    stopMicMeter();
+    const label=$("micLevelText");
+    if(label)label.textContent="Live meter unavailable";
+  }
+}
 function discardAudio(){
-  stopRecognition();
+  stopRecognition();stopMicMeter();recordingBlob=null;
   if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio.hidden=true;}
   if(recordingURL){URL.revokeObjectURL(recordingURL);recordingURL=null;}
   recordedFor=null;recognizedText=null;recognizerFailure="";
@@ -551,7 +593,9 @@ async function toggleRecord(){
   if(!current())return;
   if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder==="undefined")return notify("Microphone recording requires HTTPS or localhost in a supported browser.","warn");
   discardAudio();let pending;
-  try{pending=await navigator.mediaDevices.getUserMedia({audio:true});}
+  try{pending=await navigator.mediaDevices.getUserMedia({audio:{
+    channelCount:{ideal:1},echoCancellation:true,noiseSuppression:false,autoGainControl:true
+  }});}
   catch{return notify("Microphone not available or permission denied.","warn");}
   stream=pending;let chunks=[];let local;
   try{
@@ -562,41 +606,91 @@ async function toggleRecord(){
   recorder=local;attemptVersion++;const thisId=current().id, thisMode=practiceMode;
   local.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
   local.onstop=()=>{
+    stopMicMeter();
     pending.getTracks().forEach(t=>t.stop());stream=null;
     const blob=new Blob(chunks,{type:local.mimeType||chunks[0]?.type||"audio/webm"});
     if(blob.size&&thisId===current()?.id){
+      recordingBlob=blob;
       if(recordingURL)URL.revokeObjectURL(recordingURL);
       recordingURL=URL.createObjectURL(blob);recordedFor=thisId+"|"+thisMode;
       playbackAudio.pause();
+      playbackAudio.muted=false;playbackAudio.volume=1;playbackAudio.playbackRate=1;
       playbackAudio.src=recordingURL;
       playbackAudio.preload="auto";
       playbackAudio.hidden=false;
       playbackAudio.load();
+      playbackAudio.onerror=()=>notify("The recording was captured, but this browser could not decode its audio. Try the backup playback button.", "warn");
       if(mode==="lesson")lessonPracticed.add(thisId);
       $("replay").disabled=false;
       updateLessonStatus();
       recognitionBusy=false;
       recognizerFailure="Your recording is ready. Press Check my "+thisMode+" to analyse this recording. You do not need to speak again.";
-      notify("Recording saved. You can now replay your voice.", "ok");
+      const kb=Math.max(1,Math.round(blob.size/1024));
+      const meter=$("micLevelText");
+      if(meter)meter.textContent=`Captured ${kb} KB · peak microphone level ${micPeakLevel}%`;
+      notify(micPeakLevel<3
+        ? "Recording saved, but the microphone level was very low. Check your Mac input volume and selected microphone."
+        : "Recording saved. Use My voice or the player to hear it.", "ok");
       showTranscript();enableControls();
     }else notify("No usable recording was captured.","warn");
   };
+  await startMicMeter(pending);
   local.start(250);$("record").textContent="■ Stop";
-  notify(`Recording… say the ${practiceMode}, then press Stop. Check my ${practiceMode} will analyse this same recording.`);
+  notify(`Recording… say the ${practiceMode}, then press Stop. Watch the microphone meter to confirm your voice is being picked up.`);
 }
-function replay(){
-  if(!recordingForCurrent()||!recordingURL)return notify("Record first.","warn");
+async function playRecordingWithWebAudio(){
+  if(!recordingBlob)throw new Error("The recording data is missing.");
+  const Ctx=window.AudioContext||window.webkitAudioContext;
+  if(!Ctx)throw new Error("Backup audio playback is not supported in this browser.");
+  const ctx=new Ctx();
+  try{
+    await ctx.resume();
+    const buffer=await ctx.decodeAudioData(await recordingBlob.arrayBuffer());
+    const source=ctx.createBufferSource();
+    const gain=ctx.createGain();gain.gain.value=1;
+    source.buffer=buffer;source.connect(gain);gain.connect(ctx.destination);
+    source.onended=()=>ctx.close().catch(()=>{});
+    source.start(0);
+  }catch(error){ctx.close().catch(()=>{});throw error;}
+}
+async function replay(){
+  if(!recordingForCurrent()||!recordingURL||!recordingBlob)return notify("Record first.","warn");
   if(!playbackAudio)return notify("The audio player is unavailable. Please refresh and record again.","warn");
-  // Replay through the same visible audio element that holds the MediaRecorder blob.
   playbackAudio.hidden=false;
-  playbackAudio.volume=1;
-  playbackAudio.currentTime=0;
-  const result=playbackAudio.play();
-  if(result?.then){
-    result.then(()=>notify("Playing your recording.","ok"))
-      .catch(()=>notify("Playback was blocked. Check your browser's sound output and try again.","warn"));
-  }else{
-    notify("Playing your recording.","ok");
+  playbackAudio.muted=false;playbackAudio.defaultMuted=false;
+  playbackAudio.volume=1;playbackAudio.playbackRate=1;
+  try{
+    playbackAudio.pause();
+    try{playbackAudio.currentTime=0;}catch{}
+    await playbackAudio.play();
+    notify("Playing your recording at full volume.","ok");
+  }catch(error){
+    try{
+      await playRecordingWithWebAudio();
+      notify("Using backup audio playback for your recording.","ok");
+    }catch(fallbackError){
+      notify("Playback failed: "+errorMessage(fallbackError)+". Check your Mac output volume and try the speaker test.", "warn");
+    }
+  }
+}
+async function testSpeakers(){
+  const Ctx=window.AudioContext||window.webkitAudioContext;
+  if(!Ctx)return notify("This browser does not support the speaker test.","warn");
+  let ctx;
+  try{
+    ctx=new Ctx();await ctx.resume();
+    const oscillator=ctx.createOscillator(),gain=ctx.createGain();
+    oscillator.type="sine";oscillator.frequency.value=660;
+    gain.gain.setValueAtTime(0.0001,ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.09,ctx.currentTime+0.04);
+    gain.gain.setTargetAtTime(0.0001,ctx.currentTime+0.25,0.08);
+    oscillator.connect(gain);gain.connect(ctx.destination);
+    oscillator.start();oscillator.stop(ctx.currentTime+0.6);
+    oscillator.onended=()=>ctx.close().catch(()=>{});
+    notify("A short speaker test tone is playing. If you hear it, sound output is working.","ok");
+  }catch(error){
+    if(ctx)ctx.close().catch(()=>{});
+    notify("Speaker test could not play: "+errorMessage(error),"warn");
   }
 }
 function step(direction){
@@ -638,6 +732,7 @@ function hook(){
   $("startPractice").onclick=startQuickLesson;
   $("openSaved").onclick=()=>navigate("progress");
   $("playModel").onclick=playModel;$("record").onclick=toggleRecord;$("replay").onclick=replay;
+  $("testSpeakers").onclick=testSpeakers;
   $("checkWord").onclick=checkWordAgain;
   $("wordMode").onclick=()=>setPracticeMode("word");
   $("sentenceMode").onclick=()=>setPracticeMode("sentence");
