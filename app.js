@@ -14,7 +14,7 @@ let lessonPracticed = new Set(), completedLessons = new Set();
 let savedIds = new Set(), totalAttempts = 0, closeAttempts = 0;
 let historyPage = 0, historyDone = false, latestRows = [];
 const PAGE_SIZE = 10;
-let recorder = null, stream = null, recordingURL = null, recordedFor = null, playbackAudio = null, replayAudio = null;
+let recorder = null, stream = null, recordingURL = null, recordedFor = null, playbackAudio = null;
 let recognizer = null, recognizedText = null, recognizerFailure = "", attemptVersion = 0;
 let recognitionRun = 0, recognitionBusy = false, lastSavedRecognitionRun = -1;
 let savingRecognitionRun = -1, manuallyReviewed = false;
@@ -149,7 +149,6 @@ function stopRecognition(){
 }
 function discardAudio(){
   stopRecognition();
-  if(replayAudio){replayAudio.pause();replayAudio.src="";replayAudio=null;}
   if(playbackAudio){playbackAudio.pause();playbackAudio.removeAttribute("src");playbackAudio.load();playbackAudio.hidden=true;}
   if(recordingURL){URL.revokeObjectURL(recordingURL);recordingURL=null;}
   recordedFor=null;recognizedText=null;recognizerFailure="";
@@ -507,7 +506,7 @@ async function getRecordedAudioTranscriber(){
       // Run Whisper Tiny English in this browser. The recording itself is not uploaded.
       const {pipeline,env}=await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1");
       if(env)env.allowLocalModels=false;
-      return pipeline("automatic-speech-recognition","onnx-community/whisper-tiny.en",{dtype:"q8"});
+      return pipeline("automatic-speech-recognition","Xenova/whisper-tiny.en",{dtype:"q8"});
     })().catch(error=>{asrPipelinePromise=null;throw error;});
   }
   return asrPipelinePromise;
@@ -526,7 +525,9 @@ async function checkWordAgain(){
     const transcriber=await getRecordedAudioTranscriber();
     if(run!==recognitionRun||attempt!==attemptVersion||wordId!==current()?.id||targetMode!==practiceMode||audioURL!==recordingURL)return;
     notify("Analysing the recording you already made…");
-    const output=await transcriber(audioURL,{language:"english",task:"transcribe"});
+    // whisper-tiny.en is English-only; its generation config already supplies task and language.
+    // Passing {language, task} makes Transformers.js reject this model.
+    const output=await transcriber(audioURL);
     if(run!==recognitionRun||attempt!==attemptVersion||wordId!==current()?.id||targetMode!==practiceMode||audioURL!==recordingURL)return;
     const transcript=String(Array.isArray(output)?output[0]?.text:output?.text||"").trim();
     if(!transcript){
@@ -553,15 +554,22 @@ async function toggleRecord(){
   try{pending=await navigator.mediaDevices.getUserMedia({audio:true});}
   catch{return notify("Microphone not available or permission denied.","warn");}
   stream=pending;let chunks=[];let local;
-  try{local=new MediaRecorder(stream);}catch{pending.getTracks().forEach(t=>t.stop());return notify("Unsupported recording format.","warn");}
+  try{
+    const preferredTypes=["audio/webm;codecs=opus","audio/webm","audio/mp4"];
+    const supportedType=preferredTypes.find(type=>MediaRecorder.isTypeSupported?.(type));
+    local=supportedType?new MediaRecorder(stream,{mimeType:supportedType}):new MediaRecorder(stream);
+  }catch{pending.getTracks().forEach(t=>t.stop());return notify("Unsupported recording format.","warn");}
   recorder=local;attemptVersion++;const thisId=current().id, thisMode=practiceMode;
   local.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
   local.onstop=()=>{
     pending.getTracks().forEach(t=>t.stop());stream=null;
-    const blob=new Blob(chunks,{type:local.mimeType||"audio/webm"});
+    const blob=new Blob(chunks,{type:local.mimeType||chunks[0]?.type||"audio/webm"});
     if(blob.size&&thisId===current()?.id){
+      if(recordingURL)URL.revokeObjectURL(recordingURL);
       recordingURL=URL.createObjectURL(blob);recordedFor=thisId+"|"+thisMode;
+      playbackAudio.pause();
       playbackAudio.src=recordingURL;
+      playbackAudio.preload="auto";
       playbackAudio.hidden=false;
       playbackAudio.load();
       if(mode==="lesson")lessonPracticed.add(thisId);
@@ -573,20 +581,23 @@ async function toggleRecord(){
       showTranscript();enableControls();
     }else notify("No usable recording was captured.","warn");
   };
-  local.start();$("record").textContent="■ Stop";
+  local.start(250);$("record").textContent="■ Stop";
   notify(`Recording… say the ${practiceMode}, then press Stop. Check my ${practiceMode} will analyse this same recording.`);
 }
 function replay(){
   if(!recordingForCurrent()||!recordingURL)return notify("Record first.","warn");
-  stopRecognition();
-  if(replayAudio){replayAudio.pause();replayAudio.src="";}
-  replayAudio=new Audio(recordingURL);
-  replayAudio.preload="auto";
-  replayAudio.volume=1;
-  replayAudio.onplay=()=>notify("Playing your recording.","ok");
-  replayAudio.onerror=()=>notify("Your recording could not be played. Please record again.","warn");
-  const result=replayAudio.play();
-  if(result?.catch)result.catch(()=>notify("Playback was blocked. Check your browser's sound output and try again.","warn"));
+  if(!playbackAudio)return notify("The audio player is unavailable. Please refresh and record again.","warn");
+  // Replay through the same visible audio element that holds the MediaRecorder blob.
+  playbackAudio.hidden=false;
+  playbackAudio.volume=1;
+  playbackAudio.currentTime=0;
+  const result=playbackAudio.play();
+  if(result?.then){
+    result.then(()=>notify("Playing your recording.","ok"))
+      .catch(()=>notify("Playback was blocked. Check your browser's sound output and try again.","warn"));
+  }else{
+    notify("Playing your recording.","ok");
+  }
 }
 function step(direction){
   if(recorder?.state==="recording")return notify("Stop recording before changing words.","warn");
